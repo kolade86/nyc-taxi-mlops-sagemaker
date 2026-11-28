@@ -1,0 +1,29 @@
+output "account_id" {
+  description = "AWS account this state belongs to (set it as the AWS_ACCOUNT_ID repo variable)"
+  value       = local.account_id
+}
+
+output "data_bucket_name" {
+  description = "Data bucket (raw/ and processed/ prefixes)"
+  value       = module.storage.data_bucket_name
+}
+
+output "artifacts_bucket_name" {
+  description = "Artifacts bucket (models, pipeline outputs, monitoring captures)"
+  value       = module.storage.artifacts_bucket_name
+}
+
+output "sagemaker_execution_role_arn" {
+  description = "SageMaker execution role ARN"
+  value       = module.iam.sagemaker_execution_role_arn
+}
+
+output "glue_job_role_arn" {
+  description = "Glue job role ARN"
+  value       = module.iam.glue_job_role_arn
+}
+
+output "github_actions_role_arn" {
+  description = "Role GitHub Actions assumes via OIDC"
+  value       = module.iam.github_actions_role_arn
+}

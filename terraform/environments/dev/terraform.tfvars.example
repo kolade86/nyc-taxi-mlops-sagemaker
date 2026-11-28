@@ -1,0 +1,6 @@
+# Copy to terraform.tfvars (ignored by Git) to override the defaults.
+# Nothing account-specific belongs here: the account ID is looked up at plan
+# time with aws_caller_identity.
+
+project_name = "nyc-taxi-mlops"
+aws_region   = "us-east-1"
