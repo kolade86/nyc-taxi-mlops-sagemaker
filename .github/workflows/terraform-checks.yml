@@ -7,6 +7,8 @@ on:
     branches: [main]
     paths:
       - 'terraform/**'
+      - 'config/data.yaml' # read by terraform/environments/dev (yamldecode)
+      - 'src/glue/**' # uploaded by terraform/modules/glue
       - '.tflint.hcl'
       - '.github/workflows/terraform-checks.yml'
 

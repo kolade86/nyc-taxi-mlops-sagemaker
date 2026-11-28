@@ -6,5 +6,7 @@
 sagemaker~=3.30
 boto3~=1.44
 pandas~=3.1
+pyarrow~=26.0   # Parquet for pandas, row counts, S3 reads in check_processed.py
+pyyaml~=6.0     # config/data.yaml
 xgboost~=3.4
 pytest~=9.2

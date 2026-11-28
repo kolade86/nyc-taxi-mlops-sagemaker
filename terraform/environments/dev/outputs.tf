@@ -23,6 +23,11 @@ output "glue_job_role_arn" {
   value       = module.iam.glue_job_role_arn
 }
 
+output "glue_zone_hourly_job_name" {
+  description = "Glue job that builds processed/zone_hourly/"
+  value       = module.glue.zone_hourly_job_name
+}
+
 output "github_actions_role_arn" {
   description = "Role GitHub Actions assumes via OIDC"
   value       = module.iam.github_actions_role_arn

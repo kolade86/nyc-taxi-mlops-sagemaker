@@ -150,6 +150,13 @@ data "aws_iam_policy_document" "glue_job" {
     resources = ["${var.data_bucket_arn}/raw/*"]
   }
 
+  # Glue downloads the job script from here at the start of each run
+  statement {
+    sid       = "ReadJobScripts"
+    actions   = ["s3:GetObject"]
+    resources = ["${var.artifacts_bucket_arn}/scripts/glue/*"]
+  }
+
   # Get and Delete too, so a job can overwrite its own output partitions
   statement {
     sid = "WriteProcessed"
@@ -267,6 +274,19 @@ data "aws_iam_policy_document" "github_actions" {
       "s3:GetReplicationConfiguration",
     ]
     resources = local.bucket_arns
+  }
+
+  # aws_s3_object refresh reads the uploaded Glue script's metadata and tags
+  statement {
+    sid       = "DescribeJobScripts"
+    actions   = ["s3:GetObject", "s3:GetObjectTagging"]
+    resources = ["${var.artifacts_bucket_arn}/scripts/glue/*"]
+  }
+
+  statement {
+    sid       = "DescribeProjectGlueJobs"
+    actions   = ["glue:GetJob", "glue:GetTags"]
+    resources = ["arn:aws:glue:${var.aws_region}:${var.account_id}:job/${var.project_name}-*"]
   }
 
   statement {

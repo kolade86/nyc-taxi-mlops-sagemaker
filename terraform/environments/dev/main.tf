@@ -7,6 +7,10 @@ locals {
 
   # Created by bootstrap-backend.sh, not by Terraform
   state_bucket_name = "${var.project_name}-${local.account_id}-terraform-state"
+
+  # config/data.yaml is the single list of months for ingestion and Glue
+  data_config = yamldecode(file("${path.root}/../../../config/data.yaml"))
+  months      = [for m in local.data_config.months : format("%04d-%02d", m.year, m.month)]
 }
 
 data "aws_caller_identity" "current" {}
@@ -30,4 +34,16 @@ module "iam" {
   artifacts_bucket_arn = module.storage.artifacts_bucket_arn
   state_bucket_name    = local.state_bucket_name
   github_repo          = var.github_repo
+}
+
+module "glue" {
+  source = "../../modules/glue"
+
+  project_name            = var.project_name
+  environment             = local.environment
+  data_bucket_name        = module.storage.data_bucket_name
+  artifacts_bucket_name   = module.storage.artifacts_bucket_name
+  glue_role_arn           = module.iam.glue_job_role_arn
+  zone_hourly_script_path = "${path.root}/../../../src/glue/zone_hourly.py"
+  months                  = local.months
 }
