@@ -17,24 +17,18 @@ from __future__ import annotations
 import argparse
 import calendar
 import os
-import subprocess
 import sys
-from pathlib import Path
 
 import pandas as pd
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-TF_DIR = REPO_ROOT / "terraform" / "environments" / "dev"
 PREFIX = "processed/zone_hourly"
 
 
 def bucket_from_terraform() -> str:
-    cmd = ["terraform", f"-chdir={TF_DIR}", "output", "-raw", "data_bucket_name"]
-    try:
-        return subprocess.run(cmd, capture_output=True, text=True, check=True).stdout.strip()
-    except (OSError, subprocess.CalledProcessError) as exc:
-        detail = getattr(exc, "stderr", "") or str(exc)
-        sys.exit(f"Could not read data_bucket_name from terraform output; pass --bucket.\n{detail.strip()}")
+    """Data bucket name from terraform output; TERRAFORM_BIN picks the binary."""
+    from tf_output import terraform_output
+
+    return terraform_output("data_bucket_name")
 
 
 def load(args) -> pd.DataFrame:
