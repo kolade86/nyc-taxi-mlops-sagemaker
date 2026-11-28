@@ -1,0 +1,19 @@
+# Terraform
+.terraform/
+backend.hcl
+*.tfstate
+*.tfstate.*
+*.tfvars
+!terraform.tfvars.example
+.tflint.d/
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Local data (never committed)
+data/
+
+# Local assistant instructions
+CLAUDE.md

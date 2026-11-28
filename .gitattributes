@@ -1,0 +1,6 @@
+# Keep LF line endings for files run or parsed on Linux (CI, SageMaker, Glue),
+# even when checked out on Windows.
+*.sh    text eol=lf
+*.tftpl text eol=lf
+*.py    text eol=lf
+*.tf    text eol=lf
