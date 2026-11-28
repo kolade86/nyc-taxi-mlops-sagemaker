@@ -1,0 +1,37 @@
+{
+  "generated": "2026-11-28",
+  "files": {
+    "yellow_tripdata_2026-08.parquet": {
+      "url": "https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_2026-08.parquet",
+      "role": "train",
+      "s3_key": "raw/yellow/year=2026/month=08/yellow_tripdata_2026-08.parquet",
+      "sha256": "6683a025443afcbb28ac4f238fcbb6334767dc69fab4a16b1eb16a78dcd013cd",
+      "size_bytes": 59043961,
+      "rows": 3336716
+    },
+    "yellow_tripdata_2026-09.parquet": {
+      "url": "https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_2026-09.parquet",
+      "role": "train",
+      "s3_key": "raw/yellow/year=2026/month=09/yellow_tripdata_2026-09.parquet",
+      "sha256": "32d8d883e3fb9c0d681f4d47b205afe0fcb2a4830739673b4dd3bafbac9b0086",
+      "size_bytes": 67374896,
+      "rows": 3876044
+    },
+    "yellow_tripdata_2026-01.parquet": {
+      "url": "https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_2026-01.parquet",
+      "role": "drift",
+      "s3_key": "raw/yellow/year=2026/month=01/yellow_tripdata_2026-01.parquet",
+      "sha256": "8b3933fe6f0d7b6d8826613c0dd724edc680ff7c49e2bd4c7635c05102728637",
+      "size_bytes": 64165080,
+      "rows": 3724889
+    },
+    "taxi_zone_lookup.csv": {
+      "url": "https://d37ci6vzurychx.cloudfront.net/misc/taxi_zone_lookup.csv",
+      "role": "reference",
+      "s3_key": "raw/reference/taxi_zone_lookup.csv",
+      "sha256": "1a99e105092230f8620f301edcca7f80d3080642ff404d28ed957d3fa222c8ed",
+      "size_bytes": 12331,
+      "rows": 265
+    }
+  }
+}

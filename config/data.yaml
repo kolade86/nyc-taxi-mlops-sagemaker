@@ -1,0 +1,29 @@
+# Source data for the NYC taxi demand forecast.
+#
+# Months were checked with an HTTP HEAD request against the TLC CloudFront
+# URL on 2026-11-28; 2026-09 was then the latest published month.
+#
+#   train: two consecutive recent months (late summer) used to fit the model
+#   drift: a month from a different season (winter, with the New Year
+#          holiday), held out for the Model Monitor drift demo in stage 6
+#
+# After changing anything here, regenerate config/data-manifest.json:
+#   python scripts/ingest_data.py --write-manifest
+
+base_url: https://d37ci6vzurychx.cloudfront.net/trip-data
+file_pattern: yellow_tripdata_{year:04d}-{month:02d}.parquet
+
+months:
+  - year: 2026
+    month: 8
+    role: train
+  - year: 2026
+    month: 9
+    role: train
+  - year: 2026
+    month: 1
+    role: drift
+
+zone_lookup:
+  url: https://d37ci6vzurychx.cloudfront.net/misc/taxi_zone_lookup.csv
+  file: taxi_zone_lookup.csv
