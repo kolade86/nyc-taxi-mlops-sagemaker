@@ -1,0 +1,90 @@
+name: Terraform Checks
+
+# Static analysis only. This workflow never authenticates to AWS and never
+# touches remote state, so it is safe to run on pull request code.
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'terraform/**'
+      - '.tflint.hcl'
+      - '.github/workflows/terraform-checks.yml'
+
+env:
+  TF_VERSION: '1.16.0'
+  TFLINT_VERSION: 'v0.66.0'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: terraform-checks-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fmt-validate:
+    name: Format & Validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: terraform fmt -check
+        run: |
+          if ! terraform fmt -check -recursive -diff terraform/; then
+            echo "::error::Terraform files are not formatted. Run: terraform fmt -recursive terraform/"
+            exit 1
+          fi
+
+      # -backend=false keeps this credential-free: it checks syntax, types and
+      # module wiring without reaching the S3 backend.
+      - name: terraform init -backend=false && validate (per module)
+        run: |
+          FAILED=0
+          for dir in terraform/environments/*/ terraform/modules/*/; do
+            [ -f "${dir}main.tf" ] || continue
+            echo "::group::validate ${dir}"
+            if terraform -chdir="${dir}" init -backend=false -input=false -no-color > /dev/null; then
+              terraform -chdir="${dir}" validate -no-color || FAILED=1
+            else
+              echo "::error::init failed for ${dir}"
+              FAILED=1
+            fi
+            echo "::endgroup::"
+          done
+          exit $FAILED
+
+  tflint:
+    name: tflint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Set up tflint
+        uses: terraform-linters/setup-tflint@v6
+        with:
+          tflint_version: ${{ env.TFLINT_VERSION }}
+
+      - name: Init plugins
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }} # avoids plugin download rate limits
+        run: tflint --init --config "${GITHUB_WORKSPACE}/.tflint.hcl"
+
+      # Fail on warnings and errors; notices are still printed.
+      - name: Run tflint
+        run: |
+          cd terraform
+          tflint --recursive --format compact \
+            --minimum-failure-severity=warning \
+            --config "${GITHUB_WORKSPACE}/.tflint.hcl"

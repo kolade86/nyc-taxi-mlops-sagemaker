@@ -1,0 +1,292 @@
+locals {
+  name_prefix = "${var.project_name}-${var.environment}"
+  bucket_arns = [var.data_bucket_arn, var.artifacts_bucket_arn]
+}
+
+# =============================================================================
+# SageMaker execution role
+# =============================================================================
+# Deliberately no AmazonSageMakerFullAccess: that policy grants broad S3, ECR,
+# iam:PassRole and more across the whole account. This role gets only what a
+# processing, training or inference job needs today. Later stages (pipelines,
+# endpoints, Model Monitor) add statements here as they need them.
+
+data "aws_iam_policy_document" "sagemaker_assume" {
+  statement {
+    actions = ["sts:AssumeRole"]
+
+    principals {
+      type        = "Service"
+      identifiers = ["sagemaker.amazonaws.com"]
+    }
+
+    # Confused-deputy guard: only SageMaker acting for this account
+    condition {
+      test     = "StringEquals"
+      variable = "aws:SourceAccount"
+      values   = [var.account_id]
+    }
+  }
+}
+
+resource "aws_iam_role" "sagemaker_execution" {
+  name               = "${local.name_prefix}-sagemaker-execution"
+  description        = "SageMaker jobs and endpoints for ${var.project_name}"
+  assume_role_policy = data.aws_iam_policy_document.sagemaker_assume.json
+}
+
+data "aws_iam_policy_document" "sagemaker_execution" {
+  statement {
+    sid       = "ListProjectBuckets"
+    actions   = ["s3:ListBucket", "s3:GetBucketLocation"]
+    resources = local.bucket_arns
+  }
+
+  statement {
+    sid = "ReadWriteProjectObjects"
+    actions = [
+      "s3:GetObject",
+      "s3:PutObject",
+      "s3:DeleteObject",
+      "s3:AbortMultipartUpload",
+    ]
+    resources = [for arn in local.bucket_arns : "${arn}/*"]
+  }
+
+  statement {
+    sid = "SageMakerLogs"
+    actions = [
+      "logs:CreateLogGroup",
+      "logs:CreateLogStream",
+      "logs:PutLogEvents",
+      "logs:DescribeLogStreams",
+    ]
+    resources = [
+      "arn:aws:logs:${var.aws_region}:${var.account_id}:log-group:/aws/sagemaker/*",
+      "arn:aws:logs:${var.aws_region}:${var.account_id}:log-group:/aws/sagemaker/*:log-stream:*",
+    ]
+  }
+
+  # GetAuthorizationToken does not support resource-level permissions
+  statement {
+    sid       = "EcrAuth"
+    actions   = ["ecr:GetAuthorizationToken"]
+    resources = ["*"]
+  }
+
+  # Built-in algorithm images (e.g. XGBoost) live in AWS-owned accounts that
+  # differ per region, so the account is a wildcard. A pull still only works
+  # where the repository policy allows this account, which the AWS-owned
+  # SageMaker repositories do.
+  statement {
+    sid = "PullBuiltInAlgorithmImages"
+    actions = [
+      "ecr:BatchCheckLayerAvailability",
+      "ecr:BatchGetImage",
+      "ecr:GetDownloadUrlForLayer",
+    ]
+    resources = ["arn:aws:ecr:${var.aws_region}:*:repository/*"]
+  }
+}
+
+resource "aws_iam_role_policy" "sagemaker_execution" {
+  name   = "least-privilege"
+  role   = aws_iam_role.sagemaker_execution.id
+  policy = data.aws_iam_policy_document.sagemaker_execution.json
+}
+
+# =============================================================================
+# Glue job role
+# =============================================================================
+
+data "aws_iam_policy_document" "glue_assume" {
+  statement {
+    actions = ["sts:AssumeRole"]
+
+    principals {
+      type        = "Service"
+      identifiers = ["glue.amazonaws.com"]
+    }
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:SourceAccount"
+      values   = [var.account_id]
+    }
+  }
+}
+
+resource "aws_iam_role" "glue_job" {
+  name               = "${local.name_prefix}-glue-job"
+  description        = "Glue ETL jobs for ${var.project_name}: raw/ to processed/"
+  assume_role_policy = data.aws_iam_policy_document.glue_assume.json
+}
+
+# The Glue service policy lets the job runtime use the Glue Data Catalog,
+# describe its own job and network setup, and write /aws-glue/* logs. It is
+# the managed policy AWS documents for Glue job roles; a hand-written copy
+# would have to track every API the Glue runtime calls internally.
+resource "aws_iam_role_policy_attachment" "glue_service" {
+  role       = aws_iam_role.glue_job.name
+  policy_arn = "arn:aws:iam::aws:policy/service-role/AWSGlueServiceRole"
+}
+
+data "aws_iam_policy_document" "glue_job" {
+  statement {
+    sid       = "ListDataPrefixes"
+    actions   = ["s3:ListBucket"]
+    resources = [var.data_bucket_arn]
+
+    condition {
+      test     = "StringLike"
+      variable = "s3:prefix"
+      values   = ["raw/", "raw/*", "processed/", "processed/*"]
+    }
+  }
+
+  statement {
+    sid       = "ReadRaw"
+    actions   = ["s3:GetObject"]
+    resources = ["${var.data_bucket_arn}/raw/*"]
+  }
+
+  # Get and Delete too, so a job can overwrite its own output partitions
+  statement {
+    sid = "WriteProcessed"
+    actions = [
+      "s3:GetObject",
+      "s3:PutObject",
+      "s3:DeleteObject",
+      "s3:AbortMultipartUpload",
+    ]
+    resources = ["${var.data_bucket_arn}/processed/*"]
+  }
+
+  # Also granted by AWSGlueServiceRole; stated here so the role keeps its logs
+  # if that attachment is ever replaced.
+  statement {
+    sid = "GlueLogs"
+    actions = [
+      "logs:CreateLogGroup",
+      "logs:CreateLogStream",
+      "logs:PutLogEvents",
+    ]
+    resources = [
+      "arn:aws:logs:${var.aws_region}:${var.account_id}:log-group:/aws-glue/*",
+      "arn:aws:logs:${var.aws_region}:${var.account_id}:log-group:/aws-glue/*:log-stream:*",
+    ]
+  }
+}
+
+resource "aws_iam_role_policy" "glue_job" {
+  name   = "data-bucket-access"
+  role   = aws_iam_role.glue_job.id
+  policy = data.aws_iam_policy_document.glue_job.json
+}
+
+# =============================================================================
+# GitHub Actions OIDC
+# =============================================================================
+# Chicken and egg: this provider and role are created BY this Terraform, so
+# the first terraform apply in each new sandbox runs from the laptop with the
+# sandbox credentials. After that, CI assumes the role with no stored keys.
+
+resource "aws_iam_openid_connect_provider" "github" {
+  url            = "https://token.actions.githubusercontent.com"
+  client_id_list = ["sts.amazonaws.com"]
+  # No thumbprint_list: AWS verifies the GitHub OIDC endpoint against its own
+  # trusted root CAs, and the AWS provider treats the list as optional.
+}
+
+data "aws_iam_policy_document" "github_assume" {
+  statement {
+    actions = ["sts:AssumeRoleWithWebIdentity"]
+
+    principals {
+      type        = "Federated"
+      identifiers = [aws_iam_openid_connect_provider.github.arn]
+    }
+
+    condition {
+      test     = "StringEquals"
+      variable = "token.actions.githubusercontent.com:aud"
+      values   = ["sts.amazonaws.com"]
+    }
+
+    # Only pull requests and the main branch of this one repository: no other
+    # branches, tags or environments.
+    condition {
+      test     = "StringEquals"
+      variable = "token.actions.githubusercontent.com:sub"
+      values = [
+        "repo:${var.github_repo}:pull_request",
+        "repo:${var.github_repo}:ref:refs/heads/main",
+      ]
+    }
+  }
+}
+
+# Name has no environment suffix, so workflows can build the ARN from the
+# AWS_ACCOUNT_ID and PROJECT_NAME repo variables alone.
+resource "aws_iam_role" "github_actions" {
+  name               = "${var.project_name}-github-actions"
+  description        = "Assumed by GitHub Actions in ${var.github_repo} via OIDC"
+  assume_role_policy = data.aws_iam_policy_document.github_assume.json
+}
+
+# For now only what terraform plan needs: read state, take the lock, and
+# refresh (describe) the resources this configuration manages.
+data "aws_iam_policy_document" "github_actions" {
+  statement {
+    sid       = "StateBucketList"
+    actions   = ["s3:ListBucket"]
+    resources = ["arn:aws:s3:::${var.state_bucket_name}"]
+  }
+
+  statement {
+    sid       = "StateRead"
+    actions   = ["s3:GetObject"]
+    resources = ["arn:aws:s3:::${var.state_bucket_name}/*"]
+  }
+
+  # use_lockfile writes and deletes <key>.tflock during plan
+  statement {
+    sid       = "StateLock"
+    actions   = ["s3:PutObject", "s3:DeleteObject"]
+    resources = ["arn:aws:s3:::${var.state_bucket_name}/*.tflock"]
+  }
+
+  statement {
+    sid = "DescribeProjectBuckets"
+    actions = [
+      "s3:ListBucket",
+      "s3:GetBucket*",
+      "s3:GetAccelerateConfiguration",
+      "s3:GetEncryptionConfiguration",
+      "s3:GetLifecycleConfiguration",
+      "s3:GetReplicationConfiguration",
+    ]
+    resources = local.bucket_arns
+  }
+
+  statement {
+    sid = "DescribeProjectIam"
+    actions = [
+      "iam:GetRole",
+      "iam:GetRolePolicy",
+      "iam:ListRolePolicies",
+      "iam:ListAttachedRolePolicies",
+      "iam:GetOpenIDConnectProvider",
+    ]
+    resources = [
+      "arn:aws:iam::${var.account_id}:role/${var.project_name}-*",
+      aws_iam_openid_connect_provider.github.arn,
+    ]
+  }
+}
+
+resource "aws_iam_role_policy" "github_actions" {
+  name   = "terraform-plan-readonly"
+  role   = aws_iam_role.github_actions.id
+  policy = data.aws_iam_policy_document.github_actions.json
+}

@@ -1,0 +1,19 @@
+output "sagemaker_execution_role_arn" {
+  description = "ARN of the SageMaker execution role"
+  value       = aws_iam_role.sagemaker_execution.arn
+}
+
+output "glue_job_role_arn" {
+  description = "ARN of the Glue job role"
+  value       = aws_iam_role.glue_job.arn
+}
+
+output "github_actions_role_arn" {
+  description = "ARN of the role GitHub Actions assumes via OIDC"
+  value       = aws_iam_role.github_actions.arn
+}
+
+output "github_oidc_provider_arn" {
+  description = "ARN of the GitHub OIDC identity provider"
+  value       = aws_iam_openid_connect_provider.github.arn
+}
