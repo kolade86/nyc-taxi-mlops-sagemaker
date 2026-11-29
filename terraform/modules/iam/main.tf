@@ -291,6 +291,113 @@ resource "aws_iam_role_policy" "mlflow_app" {
 }
 
 # =============================================================================
+# Deployment Lambda role (stage 5)
+# =============================================================================
+# The Lambda that deploys approved model versions. Everything it creates is
+# named after the endpoint: model <endpoint>-v<n>, endpoint config
+# <endpoint>-v<n>-<timestamp>, endpoint <endpoint>. The resource types per
+# action were checked with the IAM policy simulator.
+
+locals {
+  sagemaker_arn_prefix = "arn:aws:sagemaker:${var.aws_region}:${var.account_id}"
+}
+
+data "aws_iam_policy_document" "deploy_lambda_assume" {
+  statement {
+    actions = ["sts:AssumeRole"]
+
+    principals {
+      type        = "Service"
+      identifiers = ["lambda.amazonaws.com"]
+    }
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:SourceAccount"
+      values   = [var.account_id]
+    }
+  }
+}
+
+resource "aws_iam_role" "deploy_lambda" {
+  name               = "${local.name_prefix}-deploy-lambda"
+  description        = "Deploys approved ${var.model_package_group_name} versions to the endpoint"
+  assume_role_policy = data.aws_iam_policy_document.deploy_lambda_assume.json
+}
+
+data "aws_iam_policy_document" "deploy_lambda" {
+  # Re-read the approved version (status, group, git SHA, MLflow run ID)
+  # instead of trusting the event alone
+  statement {
+    sid       = "ReadApprovedPackage"
+    actions   = ["sagemaker:DescribeModelPackage"]
+    resources = ["${local.sagemaker_arn_prefix}:model-package/${var.model_package_group_name}/*"]
+  }
+
+  # Create the SageMaker model for a version (or find it on a retry), tagged
+  # with the package it came from
+  statement {
+    sid       = "Models"
+    actions   = ["sagemaker:CreateModel", "sagemaker:DescribeModel", "sagemaker:AddTags"]
+    resources = ["${local.sagemaker_arn_prefix}:model/${var.endpoint_name}-*"]
+  }
+
+  # Create the endpoint config (instance type, data capture) and read the
+  # live one to see which version is deployed
+  statement {
+    sid       = "EndpointConfigs"
+    actions   = ["sagemaker:CreateEndpointConfig", "sagemaker:DescribeEndpointConfig", "sagemaker:AddTags"]
+    resources = ["${local.sagemaker_arn_prefix}:endpoint-config/${var.endpoint_name}-*"]
+  }
+
+  # Read the endpoint's state (does it exist, which config, InService?)
+  statement {
+    sid       = "ReadEndpoint"
+    actions   = ["sagemaker:DescribeEndpoint"]
+    resources = ["${local.sagemaker_arn_prefix}:endpoint/${var.endpoint_name}"]
+  }
+
+  # Create or update the endpoint. IAM checks both the endpoint and the
+  # config being deployed; AddTags because the endpoint is created with tags.
+  statement {
+    sid     = "DeployEndpoint"
+    actions = ["sagemaker:CreateEndpoint", "sagemaker:UpdateEndpoint", "sagemaker:AddTags"]
+    resources = [
+      "${local.sagemaker_arn_prefix}:endpoint/${var.endpoint_name}",
+      "${local.sagemaker_arn_prefix}:endpoint-config/${var.endpoint_name}-*",
+    ]
+  }
+
+  # CreateModel names the SageMaker execution role as the model's role,
+  # which counts as passing it. Only that role, and only to SageMaker.
+  statement {
+    sid       = "PassExecutionRoleToSageMaker"
+    actions   = ["iam:PassRole"]
+    resources = [aws_iam_role.sagemaker_execution.arn]
+
+    condition {
+      test     = "StringEquals"
+      variable = "iam:PassedToService"
+      values   = ["sagemaker.amazonaws.com"]
+    }
+  }
+
+  # Its own logs. The log group is created by Terraform (with retention),
+  # so no logs:CreateLogGroup.
+  statement {
+    sid       = "OwnLogs"
+    actions   = ["logs:CreateLogStream", "logs:PutLogEvents"]
+    resources = ["arn:aws:logs:${var.aws_region}:${var.account_id}:log-group:/aws/lambda/${var.deploy_function_name}:*"]
+  }
+}
+
+resource "aws_iam_role_policy" "deploy_lambda" {
+  name   = "deploy-approved-models"
+  role   = aws_iam_role.deploy_lambda.id
+  policy = data.aws_iam_policy_document.deploy_lambda.json
+}
+
+# =============================================================================
 # Glue job role
 # =============================================================================
 
@@ -514,6 +621,47 @@ data "aws_iam_policy_document" "github_actions" {
     sid       = "DescribeMlflowApps"
     actions   = ["sagemaker:DescribeMlflowApp", "sagemaker:ListTags"]
     resources = ["arn:aws:sagemaker:${var.aws_region}:${var.account_id}:mlflow-app/*"]
+  }
+
+  # ---- stage 5: deployment resources (all read-only) ------------------------
+  statement {
+    sid = "DescribeDeployLambda"
+    actions = [
+      "lambda:GetFunction",
+      "lambda:GetFunctionConfiguration",
+      "lambda:GetFunctionCodeSigningConfig",
+      "lambda:GetFunctionEventInvokeConfig",
+      "lambda:GetPolicy",
+      "lambda:ListVersionsByFunction",
+      "lambda:ListTags",
+    ]
+    resources = ["arn:aws:lambda:${var.aws_region}:${var.account_id}:function:${var.project_name}-*"]
+  }
+
+  statement {
+    sid       = "DescribeApprovalRule"
+    actions   = ["events:DescribeRule", "events:ListTargetsByRule", "events:ListTagsForResource"]
+    resources = ["arn:aws:events:${var.aws_region}:${var.account_id}:rule/${var.project_name}-*"]
+  }
+
+  # Topic and its subscriptions (subscription ARNs are <topic ARN>:<id>)
+  statement {
+    sid       = "DescribeAlertsTopic"
+    actions   = ["sns:GetTopicAttributes", "sns:GetSubscriptionAttributes", "sns:ListTagsForResource"]
+    resources = ["arn:aws:sns:${var.aws_region}:${var.account_id}:${var.project_name}-*"]
+  }
+
+  statement {
+    sid       = "DescribeProjectAlarms"
+    actions   = ["cloudwatch:DescribeAlarms", "cloudwatch:ListTagsForResource"]
+    resources = ["arn:aws:cloudwatch:${var.aws_region}:${var.account_id}:alarm:${var.project_name}-*"]
+  }
+
+  # DescribeLogGroups is a list call; it cannot be narrowed below log-group:*
+  statement {
+    sid       = "DescribeLambdaLogGroups"
+    actions   = ["logs:DescribeLogGroups", "logs:ListTagsForResource"]
+    resources = ["arn:aws:logs:${var.aws_region}:${var.account_id}:log-group:*"]
   }
 
   statement {

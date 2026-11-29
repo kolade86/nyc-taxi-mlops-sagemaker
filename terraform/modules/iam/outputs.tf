@@ -22,3 +22,8 @@ output "mlflow_app_role_arn" {
   description = "ARN of the role the MLflow App uses for its artifact store"
   value       = aws_iam_role.mlflow_app.arn
 }
+
+output "deploy_lambda_role_arn" {
+  description = "ARN of the role the deployment Lambda runs as"
+  value       = aws_iam_role.deploy_lambda.arn
+}

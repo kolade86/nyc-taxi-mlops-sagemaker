@@ -9,6 +9,7 @@ on:
       - 'terraform/**'
       - 'config/data.yaml' # read by terraform/environments/dev (yamldecode)
       - 'src/glue/**' # uploaded by terraform/modules/glue
+      - 'src/deploy/**' # zipped by terraform/modules/deploy
       - '.tflint.hcl'
       - '.github/workflows/terraform-checks.yml'
 

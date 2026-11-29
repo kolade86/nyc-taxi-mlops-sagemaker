@@ -37,3 +37,13 @@ variable "mlflow_fallback_app_arn" {
     error_message = "mlflow_fallback_app_arn must be empty or an MLflow App ARN (arn:aws:sagemaker:<region>:<account>:mlflow-app/...)."
   }
 }
+
+variable "alert_email" {
+  description = "Email address for alerts (deployment failures now, Model Monitor in stage 6). No default: set it in terraform.tfvars (Git-ignored). AWS emails a confirmation link first."
+  type        = string
+
+  validation {
+    condition     = can(regex("^[^@ ]+@[^@ ]+[.][^@ ]+$", var.alert_email))
+    error_message = "alert_email must be an email address."
+  }
+}

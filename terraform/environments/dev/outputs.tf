@@ -47,3 +47,18 @@ output "github_actions_role_arn" {
   description = "Role GitHub Actions assumes via OIDC"
   value       = module.iam.github_actions_role_arn
 }
+
+output "endpoint_name" {
+  description = "SageMaker endpoint the deployment Lambda creates on approval"
+  value       = local.endpoint_name
+}
+
+output "deploy_function_name" {
+  description = "Deployment Lambda (logs: /aws/lambda/<name>)"
+  value       = module.deploy.function_name
+}
+
+output "alerts_topic_arn" {
+  description = "SNS alerts topic"
+  value       = module.deploy.alerts_topic_arn
+}
