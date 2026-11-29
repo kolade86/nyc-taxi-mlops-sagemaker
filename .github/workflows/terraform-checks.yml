@@ -65,6 +65,19 @@ jobs:
           done
           exit $FAILED
 
+      # Modules with a tests/ directory have offline terraform tests (mocked
+      # AWS provider, plan only): e.g. the drift alarm wiring.
+      - name: terraform test (modules with tests)
+        run: |
+          FAILED=0
+          for dir in terraform/modules/*/; do
+            [ -d "${dir}tests" ] || continue
+            echo "::group::test ${dir}"
+            terraform -chdir="${dir}" test -no-color || FAILED=1
+            echo "::endgroup::"
+          done
+          exit $FAILED
+
   tflint:
     name: tflint
     runs-on: ubuntu-latest

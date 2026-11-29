@@ -62,3 +62,8 @@ output "alerts_topic_arn" {
   description = "SNS alerts topic"
   value       = module.deploy.alerts_topic_arn
 }
+
+output "drift_alarm_names" {
+  description = "CloudWatch alarms on Model Monitor drift (email via the alerts topic)"
+  value       = module.monitoring.drift_alarm_names
+}

@@ -3,6 +3,7 @@
 
     python scripts/invoke_endpoint.py                 # first 10 rows
     python scripts/invoke_endpoint.py --rows 25 --random
+    python scripts/invoke_endpoint.py --zone 161 --start "2026-09-15 07:00" --rows 6   # Midtown rush hour
     python scripts/invoke_endpoint.py --test-uri s3://.../test_with_header/test.csv
 
 By default the rows come from the September test file of the pipeline run
@@ -55,6 +56,19 @@ def payload(rows: pd.DataFrame) -> str:
     return features.to_csv(header=False, index=False, lineterminator="\n")  # not \r\n on Windows
 
 
+def choose_rows(test: pd.DataFrame, n: int, zone: int | None = None, start: str | None = None,
+                random: bool = False) -> pd.DataFrame:
+    """Filter by zone and start hour, then take the first (or random) n rows in time order."""
+    if zone is not None:
+        test = test[test["PULocationID"] == zone]
+    if start:
+        hours = pd.to_datetime(test["pickup_hour"])
+        test = test[hours >= pd.Timestamp(start)].assign(_h=hours).sort_values(["_h", "PULocationID"]).drop(columns="_h")
+    if random and len(test) > n:
+        return test.sample(n)
+    return test.head(n)
+
+
 def parse_predictions(body: str) -> list[float]:
     """Built-in XGBoost answers with comma- or newline-separated numbers."""
     return [float(x) for x in re.split(r"[,\s]+", body.strip()) if x]
@@ -65,6 +79,8 @@ def main(argv=None) -> int:
     parser.add_argument("--endpoint", help="default: terraform output endpoint_name")
     parser.add_argument("--rows", type=int, default=10)
     parser.add_argument("--random", action="store_true", help="random rows instead of the first ones")
+    parser.add_argument("--zone", type=int, help="only this pickup zone, e.g. 161 (Midtown Center)")
+    parser.add_argument("--start", help='only hours from this time on, e.g. "2026-09-15 07:00"')
     parser.add_argument("--test-uri", help="S3 URI or local path of a test_with_header CSV")
     parser.add_argument("--region")
     args = parser.parse_args(argv)
@@ -74,9 +90,11 @@ def main(argv=None) -> int:
     sm, s3, runtime = session.client("sagemaker"), session.client("s3"), session.client("sagemaker-runtime")
 
     uri = args.test_uri or test_file_for_deployed_version(sm, endpoint)
-    test = read_csv(uri, s3)
-    rows = test.sample(args.rows, random_state=None) if args.random else test.head(args.rows)
-    print(f"{len(rows)} rows from {uri}")
+    rows = choose_rows(read_csv(uri, s3), args.rows, args.zone, args.start, args.random)
+    if rows.empty:
+        sys.exit("No rows match --zone/--start in the test file.")
+    print(f"{len(rows)} rows from {uri}"
+          + (f", zone {args.zone}" if args.zone else "") + (f", from {args.start}" if args.start else ""))
 
     response = runtime.invoke_endpoint(
         EndpointName=endpoint, ContentType="text/csv", Accept="text/csv", Body=payload(rows)
