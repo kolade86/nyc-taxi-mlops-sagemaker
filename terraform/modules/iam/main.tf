@@ -170,21 +170,34 @@ data "aws_iam_policy_document" "sagemaker_execution" {
     }
   }
 
-  # Training jobs publish their metrics (train/validation MAE per round) to
-  # CloudWatch; listed in the AWS execution-role requirements for
-  # CreateTrainingJob. PutMetricData has no resource ARNs, so it is limited
-  # to SageMaker's namespaces instead.
+  # CloudWatch metrics from jobs running as this role:
+  # - training jobs (train/validation MAE per round), listed in the AWS
+  #   execution-role requirements for CreateTrainingJob;
+  # - Model Monitor data-quality runs (stage 6), which publish
+  #   feature_baseline_drift_* etc. to /aws/sagemaker/Endpoints/data-metric
+  #   (documented). Some AWS material spells it without the leading slash
+  #   (aws/sagemaker/Endpoints/data-metrics), so that form is allowed too.
+  # PutMetricData has no resource ARNs, so it is limited by namespace.
   statement {
-    sid       = "TrainingMetrics"
+    sid       = "SageMakerMetrics"
     actions   = ["cloudwatch:PutMetricData"]
     resources = ["*"]
 
     condition {
       test     = "StringLike"
       variable = "cloudwatch:namespace"
-      values   = ["/aws/sagemaker/*"]
+      values   = ["/aws/sagemaker/*", "aws/sagemaker/Endpoints/*"]
     }
   }
+
+  # Model Monitor (stage 6) needs nothing else here. Its jobs read
+  # datacapture/ and the baseline and write monitoring/ in the artifacts
+  # bucket (ReadWriteProjectObjects), pull the Model Monitor image
+  # (PullBuiltInAlgorithmImages: AWS-owned account 156813124566 in
+  # us-east-1) and log to /aws/sagemaker/ProcessingJobs (SageMakerLogs). No
+  # extra job-name prefixes: the baselining job is started by
+  # setup_monitoring.py with your credentials, and scheduled runs are started
+  # by the SageMaker service; this role only runs them.
 }
 
 resource "aws_iam_role_policy" "sagemaker_execution" {

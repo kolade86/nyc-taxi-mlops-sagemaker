@@ -98,3 +98,15 @@ module "deploy" {
   data_capture_s3_uri          = "s3://${module.storage.artifacts_bucket_name}/datacapture/"
   alert_email                  = var.alert_email
 }
+
+module "monitoring" {
+  source = "../../modules/monitoring"
+
+  endpoint_name = local.endpoint_name
+  # The names scripts/setup_monitoring.py gives the schedules
+  schedule_names = {
+    hourly   = "${local.endpoint_name}-data-quality"
+    one_time = "${local.endpoint_name}-data-quality-now"
+  }
+  alerts_topic_arn = module.deploy.alerts_topic_arn
+}

@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""Send feature rows from one month to the endpoint, one request per row.
+
+    python scripts/send_traffic.py --month 2026-09               # normal traffic
+    python scripts/send_traffic.py --month 2026-01 --rows 2000   # drift traffic
+    python scripts/send_traffic.py --month 2026-09 --zone 161 --start "2026-09-15 07:00" --rows 6
+
+Features are built with the pipeline's features.py from processed/zone_hourly
+(see month_features.py): 2026-09 gets its lags from August, like the
+pipeline's test set; 2026-01 stands alone (its first ~8 days have no full lag
+history and are dropped).
+
+Rows are drawn at random across the month (seeded), not taken from the top:
+the file is ordered by zone and hour, so its first rows are all zone 1 at
+night, which would look like drift even for a normal month.
+
+One row per request: each request becomes one data capture record, which is
+the unit Model Monitor analyses. At the default 5 requests/second, 1,000 rows
+take about 3.5 minutes.
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+import time
+
+import boto3
+import pandas as pd
+
+from endpoint_info import from_terraform, region
+from month_features import F, ProcessedData, month_features
+
+
+def select_rows(rows: pd.DataFrame, n: int, zone: int | None = None, start: str | None = None,
+                seed: int = 0) -> pd.DataFrame:
+    """Up to n rows: optionally one zone and/or from a start hour; random
+    across the month (seeded) unless a start is given, then in time order."""
+    if zone is not None:
+        rows = rows[rows["PULocationID"] == zone]
+    if start:
+        rows = rows[rows["pickup_hour"] >= pd.Timestamp(start)].sort_values(["pickup_hour", "PULocationID"])
+        return rows.head(n).reset_index(drop=True)
+    if len(rows) > n:
+        rows = rows.sample(n, random_state=seed)
+    return rows.reset_index(drop=True)
+
+
+def payload_lines(rows: pd.DataFrame) -> list[str]:
+    """One headerless CSV line per row: the 7 features in training order, no label.
+
+    Written with the same to_csv call as the training files (features.py), so
+    values look identical (5.0, not 5). Model Monitor infers each column's
+    type from the text; a different format could show up as a data type
+    violation that has nothing to do with drift.
+    """
+    return rows[F.FEATURES].to_csv(header=False, index=False, lineterminator="\n").splitlines()
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--month", required=True, help="YYYY-MM: 2026-09 for normal traffic, 2026-01 for drift")
+    parser.add_argument("--rows", type=int, default=1000)
+    parser.add_argument("--rate", type=float, default=5.0, help="requests per second (default 5)")
+    parser.add_argument("--zone", type=int, help="only this pickup zone (e.g. 161 Midtown Center)")
+    parser.add_argument("--start", help='only hours from this time on, e.g. "2026-09-15 07:00"')
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--processed-dir", help="local processed/zone_hourly copy (default: S3)")
+    parser.add_argument("--bucket", help="data bucket (default: terraform output data_bucket_name)")
+    parser.add_argument("--endpoint", help="default: terraform output endpoint_name")
+    parser.add_argument("--region")
+    parser.add_argument("--dry-run", action="store_true", help="print the first payloads, call nothing")
+    args = parser.parse_args(argv)
+
+    source = (ProcessedData(local_dir=args.processed_dir) if args.processed_dir
+              else ProcessedData(bucket=from_terraform(args.bucket, "data_bucket_name"), region=args.region))
+    rows = select_rows(month_features(args.month, source), args.rows, args.zone, args.start, args.seed)
+    if rows.empty:
+        sys.exit("No rows match --zone/--start for that month.")
+    print(f"{len(rows):,} rows from {args.month}"
+          + (f", zone {args.zone}" if args.zone else "") + (f", from {args.start}" if args.start else ""))
+
+    lines = payload_lines(rows)
+    if args.dry_run:
+        for (_, row), line in list(zip(rows.iterrows(), lines))[:5]:
+            print(f"  {row['pickup_hour']}  {line}   (actual {int(row['trips'])})")
+        return 0
+
+    endpoint = from_terraform(args.endpoint, "endpoint_name")
+    runtime = boto3.client("sagemaker-runtime", region_name=region(args.region))
+    interval = 1.0 / args.rate
+    print(f"Sending to {endpoint} at {args.rate:g}/s (about {len(rows) / args.rate / 60:.1f} min)")
+    errors, abs_err, started = 0, 0.0, time.time()
+    for i, (line, actual) in enumerate(zip(lines, rows["trips"]), 1):
+        t0 = time.time()
+        try:
+            response = runtime.invoke_endpoint(EndpointName=endpoint, ContentType="text/csv", Body=line)
+            abs_err += abs(float(response["Body"].read().decode().strip()) - actual)
+        except Exception as exc:  # keep going; report at the end
+            errors += 1
+            if errors <= 3:
+                print(f"  request {i} failed: {exc}")
+        if i % 100 == 0 or i == len(rows):
+            print(f"  {i:,}/{len(rows):,} sent, {errors} errors")
+        time.sleep(max(0.0, interval - (time.time() - t0)))
+    ok = len(rows) - errors
+    print(f"Done in {(time.time() - started) / 60:.1f} min: {ok:,} ok, {errors} failed"
+          + (f", MAE vs actual {abs_err / ok:.2f}" if ok else ""))
+    print("Captured under s3://<artifacts>/datacapture/ (appears within a few minutes).")
+    return 0 if errors == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
