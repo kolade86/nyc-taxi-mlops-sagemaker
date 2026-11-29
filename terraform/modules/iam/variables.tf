@@ -34,7 +34,22 @@ variable "state_bucket_name" {
 }
 
 variable "github_repo" {
-  description = "GitHub repository (owner/name) trusted by the CI role"
+  description = "GitHub repository (owner/name) trusted by the CI roles"
+  type        = string
+
+  validation {
+    condition     = can(regex("^[^/]+/[^/]+$", var.github_repo))
+    error_message = "github_repo must be owner/name."
+  }
+}
+
+variable "github_owner_id" {
+  description = "Numeric ID of the repository owner; part of the immutable OIDC subject"
+  type        = string
+}
+
+variable "github_repo_id" {
+  description = "Numeric ID of the repository; part of the immutable OIDC subject"
   type        = string
 }
 

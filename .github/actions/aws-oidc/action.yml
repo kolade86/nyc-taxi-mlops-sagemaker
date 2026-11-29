@@ -61,6 +61,7 @@ runs:
       env:
         ACCOUNT_ID: ${{ inputs.account-id }}
         ROLE: ${{ inputs.project }}-${{ inputs.role }}
+        REGION: ${{ inputs.region }}
       run: |
         MASKED="****${ACCOUNT_ID#"${ACCOUNT_ID%????}"}"
         echo "::error title=Could not assume ${ROLE}::AWS_ACCOUNT_ID (${MASKED}) may be from an expired sandbox. Start a new sandbox, run ./terraform/bootstrap-backend.sh and terraform apply from your laptop, then: gh variable set AWS_ACCOUNT_ID --body <new account id>"
@@ -75,7 +76,19 @@ runs:
           echo "3. \`gh variable set AWS_ACCOUNT_ID --body <new account id>\` and re-run this workflow."
           echo ""
           echo "Other causes, if the sandbox is current: the role hasn't been created yet (step 2),"
-          echo "or this job's GitHub environment isn't the one the role trusts."
+          echo "or the token's subject (sub) isn't the one the role trusts: wrong GitHub environment,"
+          echo "or a subject format change (this repo's subjects include the owner and repo IDs)."
+          echo ""
+          echo "**Check the sub claim** AWS received (CloudTrail, with sandbox credentials) against what the role trusts:"
+          echo ""
+          echo '```bash'
+          echo "aws cloudtrail lookup-events --region ${REGION} \\"
+          echo "  --lookup-attributes AttributeKey=EventName,AttributeValue=AssumeRoleWithWebIdentity \\"
+          echo "  --max-results 5 --query 'Events[].CloudTrailEvent' --output text | grep -o '\"userName\":\"[^\"]*\"'"
+          echo ""
+          echo "terraform -chdir=terraform/environments/dev output github_oidc_subjects   # what the roles trust"
+          echo "gh api repos/${GITHUB_REPOSITORY}/actions/oidc/customization/sub --jq .sub_claim_prefix   # what GitHub issues"
+          echo '```'
         } >> "$GITHUB_STEP_SUMMARY"
         exit 1
 

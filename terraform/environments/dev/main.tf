@@ -51,6 +51,8 @@ module "iam" {
   artifacts_bucket_arn = module.storage.artifacts_bucket_arn
   state_bucket_name    = local.state_bucket_name
   github_repo          = var.github_repo
+  github_owner_id      = var.github_owner_id
+  github_repo_id       = var.github_repo_id
 
   model_package_group_name = local.zone_demand_name
   pipeline_name            = local.zone_demand_name

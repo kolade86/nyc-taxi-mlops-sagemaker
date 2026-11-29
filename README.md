@@ -395,11 +395,29 @@ trusts exactly one environment of this repository.
 **Why environments.** The plan runs via `workflow_run`, which GitHub executes
 in the default branch's context: its OIDC subject would be `…:ref:refs/heads/main`
 for every such job, never `…:pull_request`. With `environment: X`, the subject
-is `repo:<repo>:environment:X`, so each role is tied to one workflow job.
+names the environment, so each role is tied to one workflow job.
 `scripts/setup_github_environments.sh` (one time, GitHub only) restricts all
 three environments to `main` and makes every apply wait for your approval.
 GitHub enforces those rules, so a workflow added on another branch can't use
 the roles.
+
+**The exact subjects.** This repository uses GitHub's *immutable* OIDC
+subject, which includes the owner and repository IDs:
+
+```
+repo:kolade86@89594848/nyc-taxi-mlops-sagemaker@1475998300:environment:terraform-plan
+repo:kolade86@89594848/nyc-taxi-mlops-sagemaker@1475998300:environment:pipeline
+repo:kolade86@89594848/nyc-taxi-mlops-sagemaker@1475998300:environment:terraform-apply
+```
+
+Each role trusts exactly one of these (`StringEquals`, no wildcards).
+- **Where they come from:** the IDs are the Terraform variables
+  `github_owner_id` and `github_repo_id` (from
+  `gh api repos/kolade86/nyc-taxi-mlops-sagemaker --jq '.owner.id, .id'`).
+- **Seeing them:** `terraform output github_oidc_subjects`.
+- **Why IDs and not just names:** a name can be released and taken by someone
+  else, but IDs are never reassigned. So a repository that later gets this
+  name, but isn't this repository, is not trusted.
 
 **One-time GitHub setup:**
 
@@ -426,6 +444,7 @@ pytest
 - Glue (EMRFS) writes a `processed_$folder$` marker object at the bucket root next to `processed/`; the Glue role allows Put/Delete on that exact key only.
 - On Windows, Python can pick up a different `terraform.exe` from `C:\Windows\System32` than your shell does; the scripts use the one on PATH, or set `TERRAFORM_BIN=/path/to/terraform` (or pass `--bucket`).
 - The pipeline's Register step always calls `CreateModelPackageGroup` (with tags) on the group Terraform already created; the SageMaker role allows Create/Describe/AddTags on that one group's ARN only.
+- GitHub OIDC subjects for this repository include the owner and repo IDs (`repo:kolade86@89594848/nyc-taxi-mlops-sagemaker@1475998300:…`, GitHub's immutable subject format for repositories created after 15 July 2026); trust policies that use the name-only form (`repo:kolade86/nyc-taxi-mlops-sagemaker:…`) never match. If an assume-role fails, the workflow summary shows the CloudTrail command to see the `sub` AWS received.
 - SageMaker Model Monitor is closed to new customers (`CreateDataQualityJobDefinition`: "This operation is in maintenance mode and is not available to new customers."); drift monitoring is our own Lambda instead (see Monitoring).
 
 ## License

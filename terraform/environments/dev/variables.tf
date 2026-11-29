@@ -16,9 +16,43 @@ variable "aws_region" {
 }
 
 variable "github_repo" {
-  description = "GitHub repository (owner/name) whose workflows may assume the CI role"
+  description = "GitHub repository (owner/name) whose workflows may assume the CI roles"
   type        = string
   default     = "kolade86/nyc-taxi-mlops-sagemaker"
+}
+
+# GitHub OIDC tokens for this repository carry an *immutable* subject that
+# includes the owner and repository IDs:
+#   repo:kolade86@89594848/nyc-taxi-mlops-sagemaker@1475998300:environment:<env>
+# (repositories created after 15 July 2026 use this format by default; see
+# GitHub's OIDC reference, "Immutable subject claims"). Where the IDs come from:
+#   gh api repos/kolade86/nyc-taxi-mlops-sagemaker --jq '.owner.id, .id'
+#   gh api repos/kolade86/nyc-taxi-mlops-sagemaker/actions/oidc/customization/sub --jq .sub_claim_prefix
+# Why IDs are safer than names: a name can be given up and taken by someone
+# else (rename, delete and re-create, account recycling), and a trust policy
+# that matches only names would then trust *their* workflows. IDs are never
+# reassigned, so the roles trust this repository and nothing that later
+# borrows its name.
+variable "github_owner_id" {
+  description = "Numeric ID of the GitHub repository owner (immutable OIDC subject)"
+  type        = string
+  default     = "89594848"
+
+  validation {
+    condition     = can(regex("^[0-9]+$", var.github_owner_id))
+    error_message = "github_owner_id must be the numeric owner ID."
+  }
+}
+
+variable "github_repo_id" {
+  description = "Numeric ID of the GitHub repository (immutable OIDC subject)"
+  type        = string
+  default     = "1475998300"
+
+  validation {
+    condition     = can(regex("^[0-9]+$", var.github_repo_id))
+    error_message = "github_repo_id must be the numeric repository ID."
+  }
 }
 
 variable "create_mlflow_app" {
