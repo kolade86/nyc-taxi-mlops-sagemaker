@@ -1,12 +1,22 @@
 # Local development and tests (Python 3.12).
 #   python -m venv .venv && .venv/Scripts/activate   (Windows)
 #   pip install -r requirements-dev.txt
-# Compatible-release pins: patch updates allowed, no surprise major versions.
-# Note: sagemaker 3.x has a different API from the 2.x SDK most tutorials use.
-sagemaker~=3.30
+# Compatible-release pins (patch updates allowed), except the SageMaker SDK.
+
+# SageMaker Python SDK v3, pinned exactly. v3 is a different API from the 2.x
+# SDK most tutorials use, the meta-package does not pin its own parts, and
+# src/pipeline/pipeline.py relies on details of these versions
+# (SAGEMAKER_VALIDATE_ROLE, ModelBuilder's dependencies field).
+sagemaker==3.30.0
+sagemaker-core==2.30.0
+sagemaker-mlops==1.30.0
+sagemaker-serve==1.30.0
+sagemaker-train==1.30.0
+
 boto3~=1.44
 pandas~=3.1
 pyarrow~=26.0   # Parquet for pandas, row counts, S3 reads in check_processed.py
 pyyaml~=6.0     # config/data.yaml
+# Local experiments only; the pipeline uses the built-in XGBoost 3.2-0 image
 xgboost~=3.4
 pytest~=9.2

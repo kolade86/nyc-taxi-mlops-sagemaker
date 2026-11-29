@@ -87,6 +87,86 @@ data "aws_iam_policy_document" "sagemaker_execution" {
     ]
     resources = ["arn:aws:ecr:${var.aws_region}:*:repository/*"]
   }
+
+  # ---- SageMaker Pipeline (stage 3) ----------------------------------------
+  # The same role runs the pipeline and its jobs. SageMaker Pipelines names
+  # the jobs it starts "pipelines-<execution id>-<step>-<suffix>", so job
+  # permissions are limited to that prefix.
+
+  # Start, watch and (when an execution is stopped) stop the Features and
+  # Evaluate processing jobs and the Train training job.
+  statement {
+    sid = "PipelineJobs"
+    actions = [
+      "sagemaker:CreateProcessingJob",
+      "sagemaker:DescribeProcessingJob",
+      "sagemaker:StopProcessingJob",
+      "sagemaker:CreateTrainingJob",
+      "sagemaker:DescribeTrainingJob",
+      "sagemaker:StopTrainingJob",
+    ]
+    resources = [
+      "arn:aws:sagemaker:${var.aws_region}:${var.account_id}:processing-job/pipelines-*",
+      "arn:aws:sagemaker:${var.aws_region}:${var.account_id}:training-job/pipelines-*",
+    ]
+  }
+
+  # Register step: add a version to this project's model package group, and
+  # read the group and its versions back. No other group is reachable.
+  statement {
+    sid = "RegisterInProjectGroup"
+    actions = [
+      "sagemaker:CreateModelPackage",
+      "sagemaker:DescribeModelPackage",
+      "sagemaker:DescribeModelPackageGroup",
+    ]
+    resources = [
+      "arn:aws:sagemaker:${var.aws_region}:${var.account_id}:model-package-group/${var.model_package_group_name}",
+      "arn:aws:sagemaker:${var.aws_region}:${var.account_id}:model-package/${var.model_package_group_name}/*",
+    ]
+  }
+
+  # Pipelines tags the jobs and model packages it creates (with the
+  # execution ARN); creating a resource with tags needs AddTags on it.
+  statement {
+    sid     = "TagPipelineResources"
+    actions = ["sagemaker:AddTags"]
+    resources = [
+      "arn:aws:sagemaker:${var.aws_region}:${var.account_id}:processing-job/pipelines-*",
+      "arn:aws:sagemaker:${var.aws_region}:${var.account_id}:training-job/pipelines-*",
+      "arn:aws:sagemaker:${var.aws_region}:${var.account_id}:model-package/${var.model_package_group_name}/*",
+    ]
+  }
+
+  # Each job is created with this same role as its execution role, which
+  # counts as passing the role. Only to SageMaker, and only this role.
+  statement {
+    sid       = "PassSelfToSageMaker"
+    actions   = ["iam:PassRole"]
+    resources = [aws_iam_role.sagemaker_execution.arn]
+
+    condition {
+      test     = "StringEquals"
+      variable = "iam:PassedToService"
+      values   = ["sagemaker.amazonaws.com"]
+    }
+  }
+
+  # Training jobs publish their metrics (train/validation MAE per round) to
+  # CloudWatch; listed in the AWS execution-role requirements for
+  # CreateTrainingJob. PutMetricData has no resource ARNs, so it is limited
+  # to SageMaker's namespaces instead.
+  statement {
+    sid       = "TrainingMetrics"
+    actions   = ["cloudwatch:PutMetricData"]
+    resources = ["*"]
+
+    condition {
+      test     = "StringLike"
+      variable = "cloudwatch:namespace"
+      values   = ["/aws/sagemaker/*"]
+    }
+  }
 }
 
 resource "aws_iam_role_policy" "sagemaker_execution" {
@@ -303,6 +383,13 @@ data "aws_iam_policy_document" "github_actions" {
     sid       = "DescribeProjectGlueJobs"
     actions   = ["glue:GetJob", "glue:GetTags"]
     resources = ["arn:aws:glue:${var.aws_region}:${var.account_id}:job/${var.project_name}-*"]
+  }
+
+  # aws_sagemaker_model_package_group refresh
+  statement {
+    sid       = "DescribeProjectModelPackageGroups"
+    actions   = ["sagemaker:DescribeModelPackageGroup", "sagemaker:ListTags"]
+    resources = ["arn:aws:sagemaker:${var.aws_region}:${var.account_id}:model-package-group/${var.project_name}-*"]
   }
 
   statement {

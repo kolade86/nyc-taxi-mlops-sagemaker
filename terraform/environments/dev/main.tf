@@ -11,6 +11,9 @@ locals {
   # config/data.yaml is the single list of months for ingestion and Glue
   data_config = yamldecode(file("${path.root}/../../../config/data.yaml"))
   months      = [for m in local.data_config.months : format("%04d-%02d", m.year, m.month)]
+
+  # Model package group and SageMaker pipeline share this name
+  zone_demand_name = "${var.project_name}-${local.environment}-zone-demand"
 }
 
 data "aws_caller_identity" "current" {}
@@ -34,6 +37,8 @@ module "iam" {
   artifacts_bucket_arn = module.storage.artifacts_bucket_arn
   state_bucket_name    = local.state_bucket_name
   github_repo          = var.github_repo
+
+  model_package_group_name = local.zone_demand_name
 }
 
 module "glue" {
@@ -46,4 +51,10 @@ module "glue" {
   glue_role_arn           = module.iam.glue_job_role_arn
   zone_hourly_script_path = "${path.root}/../../../src/glue/zone_hourly.py"
   months                  = local.months
+}
+
+module "registry" {
+  source = "../../modules/registry"
+
+  model_package_group_name = local.zone_demand_name
 }

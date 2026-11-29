@@ -37,3 +37,8 @@ variable "github_repo" {
   description = "GitHub repository (owner/name) trusted by the CI role"
   type        = string
 }
+
+variable "model_package_group_name" {
+  description = "Model package group the SageMaker pipeline registers models into"
+  type        = string
+}

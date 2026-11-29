@@ -3,9 +3,11 @@
 # Months were checked with an HTTP HEAD request against the TLC CloudFront
 # URL on 2026-11-28; 2026-09 was then the latest published month.
 #
-#   train: two consecutive recent months (late summer) used to fit the model
+#   train: fits the model (its last 7 days are the validation set)
+#   test:  the following month, scored by the pipeline's quality gate
 #   drift: a month from a different season (winter, with the New Year
-#          holiday), held out for the Model Monitor drift demo in stage 6
+#          holiday), held out for the Model Monitor drift demo in stage 6;
+#          never used for training or evaluation
 #
 # After changing anything here, regenerate config/data-manifest.json:
 #   python scripts/ingest_data.py --write-manifest
@@ -19,7 +21,7 @@ months:
     role: train
   - year: 2026
     month: 9
-    role: train
+    role: test
   - year: 2026
     month: 1
     role: drift
