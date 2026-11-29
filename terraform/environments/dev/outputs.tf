@@ -44,8 +44,18 @@ output "mlflow_app_arn" {
 }
 
 output "github_actions_role_arn" {
-  description = "Role GitHub Actions assumes via OIDC"
+  description = "Role terraform-plan.yml assumes via OIDC"
   value       = module.iam.github_actions_role_arn
+}
+
+output "github_pipeline_role_arn" {
+  description = "Role run-pipeline.yml assumes via OIDC"
+  value       = module.iam.github_pipeline_role_arn
+}
+
+output "github_apply_role_arn" {
+  description = "Role terraform-apply.yml assumes via OIDC"
+  value       = module.iam.github_apply_role_arn
 }
 
 output "endpoint_name" {

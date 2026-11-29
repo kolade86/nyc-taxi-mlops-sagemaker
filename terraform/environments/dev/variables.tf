@@ -39,8 +39,10 @@ variable "mlflow_fallback_app_arn" {
 }
 
 variable "alert_email" {
-  description = "Email address for alerts (deployment failures, feature drift). No default: set it in terraform.tfvars (Git-ignored). AWS emails a confirmation link first."
+  description = "Email address for alerts (deployment failures, feature drift). No default: set it in terraform.tfvars (Git-ignored) locally, and as the ALERT_EMAIL repo secret for the CI plan/apply workflows. AWS emails a confirmation link first."
   type        = string
+  # Kept out of plan output, and so out of the CI job summaries
+  sensitive = true
 
   validation {
     condition     = can(regex("^[^@ ]+@[^@ ]+[.][^@ ]+$", var.alert_email))

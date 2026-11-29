@@ -53,6 +53,7 @@ module "iam" {
   github_repo          = var.github_repo
 
   model_package_group_name = local.zone_demand_name
+  pipeline_name            = local.zone_demand_name
 
   mlflow_enabled  = var.create_mlflow_app || var.mlflow_fallback_app_arn != ""
   mlflow_app_arns = local.mlflow_app_arns

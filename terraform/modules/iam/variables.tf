@@ -74,3 +74,8 @@ variable "drift_metric_namespace" {
   description = "CloudWatch namespace the drift Lambda may publish to (and only that one)"
   type        = string
 }
+
+variable "pipeline_name" {
+  description = "SageMaker pipeline the CI pipeline role may upsert and start"
+  type        = string
+}

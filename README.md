@@ -282,7 +282,8 @@ aws sts get-caller-identity
 #    Then confirm the subscription email AWS sends.
 terraform -chdir=terraform/environments/dev apply
 
-# 5. Point GitHub Actions at the new account
+# 5. Point GitHub Actions at the new account (CI/CD assumes roles there;
+#    after this, Terraform Plan/Apply and Run Pipeline work from GitHub)
 gh variable set AWS_ACCOUNT_ID --body "<account id printed above>"
 
 # 6. Python environment (first time on this laptop only)
@@ -352,13 +353,67 @@ python scripts/delete_endpoint.py
 The repository variables used by CI are `AWS_ACCOUNT_ID`, `AWS_REGION` and
 `PROJECT_NAME`. Only `AWS_ACCOUNT_ID` changes between sessions.
 
-## CI
+## CI/CD
 
-- **Terraform Checks** (pull requests touching `terraform/**`,
-  `config/data.yaml` or `src/glue/**`): `terraform fmt -check`, `init -backend=false` and `validate` per module,
-  and tflint with the AWS ruleset. No AWS credentials.
-- **Python Tests** (pull requests touching `src/**`, `scripts/**`, `tests/**`
-  or `requirements-dev.txt`): `pytest`. No AWS credentials.
+GitHub Actions reaches AWS over **OIDC**: no access keys are stored anywhere.
+Each workflow job declares a GitHub **environment**, and each AWS role
+trusts exactly one environment of this repository.
+
+```
+ pull request ──► Terraform Checks ──(success, same repo)──► Terraform Plan
+ (terraform/**)   fmt, validate,        workflow_run          env terraform-plan
+                  tflint, tests                               role <project>-github-actions (read-only)
+                  (no AWS)                                    plan → job summary, never an artifact
+
+ merge to main ──────────────────────────────────────────────► Run Pipeline
+ (src/pipeline/**, config/**,                                  env pipeline
+  scripts/run_pipeline.py) or manual                           role <project>-github-pipeline
+                                                               upload code, upsert, start (commit SHA)
+                                                                   │
+                                SageMaker: features → train → evaluate → quality gate
+                                                                   │ passes
+                                                    model version: PendingManualApproval
+                                                                   │
+                                    a person: scripts/approve_model.py  (the human gate)
+                                                                   │ Approved
+                                    EventBridge → deploy Lambda → endpoint (stage 5)
+
+ manual, type "apply" ───────────────────────────────────────► Terraform Apply
+ (from main)                                                   env terraform-apply (+ required reviewer)
+                                                               role <project>-github-apply
+                                                               fresh plan from main → apply that plan
+```
+
+| Workflow | Trigger | GitHub environment | AWS role | Can do |
+|---|---|---|---|---|
+| Terraform Checks | PR touching `terraform/**` etc. | – | none | static checks, `terraform test` |
+| Python Tests | PR touching `src/**`, `scripts/**`, `tests/**` | – | none | pytest |
+| **Terraform Plan** | after Checks succeed on a same-repo PR | `terraform-plan` | `<project>-github-actions` | read state, lock, read every managed resource |
+| **Run Pipeline** | push to main (pipeline code/config) or manual | `pipeline` | `<project>-github-pipeline` | read Terraform outputs, upload step code, upsert/start **this** pipeline as the SageMaker execution role |
+| **Terraform Apply** | manual, typed `apply`, main only | `terraform-apply` | `<project>-github-apply` | change this project's resources (names `<project>-*`) |
+
+**Why environments.** The plan runs via `workflow_run`, which GitHub executes
+in the default branch's context: its OIDC subject would be `…:ref:refs/heads/main`
+for every such job, never `…:pull_request`. With `environment: X`, the subject
+is `repo:<repo>:environment:X`, so each role is tied to one workflow job.
+`scripts/setup_github_environments.sh` (one time, GitHub only) restricts all
+three environments to `main` and makes every apply wait for your approval.
+GitHub enforces those rules, so a workflow added on another branch can't use
+the roles.
+
+**One-time GitHub setup:**
+
+```bash
+gh secret set ALERT_EMAIL                  # alert_email for plan/apply (sensitive, not in plan output)
+./scripts/setup_github_environments.sh     # environments: main only, apply needs your approval
+```
+
+**Each new sandbox:**
+- The first `terraform apply` still runs from the laptop, because it creates
+  the OIDC provider and these roles.
+- Then `gh variable set AWS_ACCOUNT_ID`.
+- If you forget, every workflow stops at the assume-role step with:
+  **"AWS_ACCOUNT_ID may be from an expired sandbox"**, plus the steps to fix it.
 
 ## Tests
 

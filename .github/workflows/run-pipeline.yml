@@ -1,0 +1,94 @@
+name: Run Pipeline
+
+# Continuous training: every change to the pipeline code, the data config or
+# the launcher on main upserts the SageMaker pipeline and starts an execution.
+# The pipeline trains, evaluates against the baseline and, if the quality gate
+# passes, registers the model as PendingManualApproval. Nothing is deployed
+# until a person approves the version (scripts/approve_model.py).
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'src/pipeline/**'
+      - 'config/**'
+      - 'scripts/run_pipeline.py'
+  workflow_dispatch:
+    inputs:
+      no_mlflow:
+        description: Run with MLflow tracking disabled
+        type: boolean
+        default: false
+
+env:
+  TF_VERSION: '1.16.0'
+  WORKING_DIR: terraform/environments/dev
+
+permissions:
+  contents: read
+  id-token: write   # GitHub OIDC -> AWS
+
+# One start at a time; a newer push doesn't cancel a start in progress
+concurrency:
+  group: run-pipeline
+  cancel-in-progress: false
+
+jobs:
+  run:
+    name: Upsert and start the pipeline
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # The pipeline role trusts only this environment (restrict it to main in
+    # GitHub: Settings > Environments > pipeline > Deployment branches)
+    environment: pipeline
+    if: github.ref == 'refs/heads/main'
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Assume the pipeline role
+        uses: ./.github/actions/aws-oidc
+        with:
+          account-id: ${{ vars.AWS_ACCOUNT_ID }}
+          region: ${{ vars.AWS_REGION }}
+          project: ${{ vars.PROJECT_NAME }}
+          role: github-pipeline
+          session-name: RunPipeline-${{ github.run_id }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      # Only to read the outputs (bucket names, roles, MLflow App ARN):
+      # run_pipeline.py calls `terraform output`, which reads the state and
+      # takes no lock
+      - name: terraform init (read outputs)
+        working-directory: ${{ env.WORKING_DIR }}
+        env:
+          ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+          PROJECT: ${{ vars.PROJECT_NAME }}
+          REGION: ${{ vars.AWS_REGION }}
+        run: |
+          terraform init -input=false -no-color \
+            -backend-config="bucket=${PROJECT}-${ACCOUNT_ID}-terraform-state" \
+            -backend-config="region=${REGION}"
+
+      # Doesn't wait for the execution (15-20 min); run_pipeline.py writes the
+      # execution ARN and links to the job summary
+      - name: Upload step code, upsert, start
+        env:
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          NO_MLFLOW: ${{ inputs.no_mlflow && '--no-mlflow' || '' }}
+        run: python scripts/run_pipeline.py --git-sha "${GITHUB_SHA}" ${NO_MLFLOW}

@@ -222,6 +222,39 @@ def follow(sm, execution_arn: str, poll_seconds: int = 30) -> str:
         time.sleep(poll_seconds)
 
 
+def github_summary(arn: str, args) -> str:
+    """Markdown for the GitHub Actions job summary (run-pipeline.yml)."""
+    execution_id = arn.rsplit("/", 1)[-1]
+    console = f"https://{args.region}.console.aws.amazon.com/sagemaker/home?region={args.region}#/pipelines"
+    return "\n".join([
+        f"## Pipeline execution started: `{execution_id}`",
+        "",
+        f"- Pipeline: `{args.pipeline_name}`",
+        f"- Commit: `{args.git_sha}`",
+        f"- Months: train `{args.train_month}`, test `{args.test_month}`",
+        f"- MLflow: `{args.mlflow_tracking_arn}`" if args.mlflow_tracking_arn != NO_MLFLOW else "- MLflow: off",
+        f"- Execution ARN: `{arn}`",
+        f"- Console: [SageMaker pipelines]({console}) (or SageMaker Studio > Pipelines > {args.pipeline_name})",
+        "",
+        "Not waited for (about 15-20 minutes). Follow it with:",
+        "",
+        "```bash",
+        f"aws sagemaker list-pipeline-execution-steps --pipeline-execution-arn {arn} \\",
+        "  --query 'PipelineExecutionSteps[].{step:StepName,status:StepStatus}' --output table",
+        "```",
+        "",
+        "If the quality gate passes, a new version waits for approval: `python scripts/approve_model.py`.",
+        "",
+    ])
+
+
+def write_github_summary(arn: str, args) -> None:
+    path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if path:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(github_summary(arn, args))
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--data-bucket")
@@ -283,6 +316,7 @@ def main(argv=None) -> int:
     )
     arn = started["PipelineExecutionArn"]
     print(f"Started {arn}")
+    write_github_summary(arn, args)
     if not args.wait:
         print("Follow it in SageMaker Studio > Pipelines, or rerun with --wait.")
         return 0
