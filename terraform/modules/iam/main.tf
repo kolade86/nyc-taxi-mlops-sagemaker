@@ -111,17 +111,35 @@ data "aws_iam_policy_document" "sagemaker_execution" {
     ]
   }
 
-  # Register step: add a version to this project's model package group, and
-  # read the group and its versions back. No other group is reachable.
+  # Register step, part 1: before adding a version, the Pipelines
+  # RegisterModel step always calls CreateModelPackageGroup (with the
+  # pipeline's tags) to make sure the group exists. The group already exists
+  # (Terraform creates it), so that call only gets "already exists" back,
+  # which the step ignores, but IAM still checks Create and AddTags on the
+  # group first. Allowed on this one group's ARN only; no other group can be
+  # created or tagged.
+  statement {
+    sid = "EnsureProjectGroup"
+    actions = [
+      "sagemaker:CreateModelPackageGroup",
+      "sagemaker:DescribeModelPackageGroup",
+      "sagemaker:AddTags",
+    ]
+    resources = [
+      "arn:aws:sagemaker:${var.aws_region}:${var.account_id}:model-package-group/${var.model_package_group_name}",
+    ]
+  }
+
+  # Register step, part 2: add a version to that group and read versions
+  # back. IAM authorizes both against the version's ARN,
+  # model-package/<group>/<n>, never the group's.
   statement {
     sid = "RegisterInProjectGroup"
     actions = [
       "sagemaker:CreateModelPackage",
       "sagemaker:DescribeModelPackage",
-      "sagemaker:DescribeModelPackageGroup",
     ]
     resources = [
-      "arn:aws:sagemaker:${var.aws_region}:${var.account_id}:model-package-group/${var.model_package_group_name}",
       "arn:aws:sagemaker:${var.aws_region}:${var.account_id}:model-package/${var.model_package_group_name}/*",
     ]
   }
