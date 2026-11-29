@@ -1,0 +1,11 @@
+Drift check on nyc-taxi-mlops-dev-zone-demand (version 1), window 2026-11-29T18:28 .. 2026-11-29T18:35 UTC
+  1,790 rows from 1,790 requests, compared with 143,780 training rows
+  hour_of_day      distance 0.000  ok      mean 11.51 now vs 11.52 in training
+  day_of_week      distance 0.002  ok      mean 3.12 now vs 3.00 in training
+  is_weekend       distance 0.000  ok      mean 0.30 now vs 0.31 in training
+  PULocationID     distance 0.000  ok      mean 131.10 now vs 132.30 in training
+  lag_24h          distance 0.077  ok      mean 18.34 now vs 16.24 in training
+  lag_168h         distance 0.074  ok      mean 17.64 now vs 16.59 in training
+  rolling_mean_7d  distance 0.190  DRIFT   mean 17.55 now vs 16.47 in training
+  RESULT: drift on rolling_mean_7d (distance >= 0.1); the alarm emails the alerts topic
+  report: s3://nyc-taxi-mlops-dev-533267117878-artifacts/monitoring/reports/2026/11/29/20261129T183530Z-drift.json
