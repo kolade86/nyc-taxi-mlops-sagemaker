@@ -24,13 +24,14 @@ REVIEWER_ID="$("$GH" api "users/${REVIEWER}" -q .id)"
 
 main_only() {
   local env="$1" reviewers="$2"
-  echo "Environment ${env}: main only${reviewers:+, required reviewer ${REVIEWER}}"
-  "$GH" api -X PUT "repos/${REPO}/environments/${env}" --input - > /dev/null <<JSON
-{
-  "deployment_branch_policy": {"protected_branches": false, "custom_branch_policies": true}
-  ${reviewers:+, "reviewers": [{"type": "User", "id": ${REVIEWER_ID}}]}
-}
-JSON
+  local body='{"deployment_branch_policy": {"protected_branches": false, "custom_branch_policies": true}'
+  if [ -n "${reviewers}" ]; then
+    body="${body}, \"reviewers\": [{\"type\": \"User\", \"id\": ${REVIEWER_ID}}]"
+    echo "Environment ${env}: main only, required reviewer ${REVIEWER}"
+  else
+    echo "Environment ${env}: main only"
+  fi
+  printf '%s}\n' "${body}" | "$GH" api -X PUT "repos/${REPO}/environments/${env}" --input - > /dev/null
   # Ignore "already exists" on re-runs
   "$GH" api -X POST "repos/${REPO}/environments/${env}/deployment-branch-policies" \
     -f name=main -f type=branch > /dev/null 2>&1 || true
