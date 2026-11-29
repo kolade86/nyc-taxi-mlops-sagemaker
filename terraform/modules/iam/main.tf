@@ -193,6 +193,103 @@ resource "aws_iam_role_policy" "sagemaker_execution" {
   policy = data.aws_iam_policy_document.sagemaker_execution.json
 }
 
+# ---- MLflow tracking (stage 4) ----------------------------------------------
+# The Evaluate step logs one MLflow run per pipeline execution. For an MLflow
+# *App* every MLflow REST call (create experiment, create run, log
+# params/metrics, ...) is authorized as one action, sagemaker:CallMlflowAppApi,
+# on the app's ARN. (The per-call sagemaker-mlflow:* actions apply to MLflow
+# tracking servers only.) Artifacts are uploaded straight to the app's S3
+# artifact store, s3://<artifacts bucket>/mlflow/, which the
+# ReadWriteProjectObjects statement above already allows.
+#
+# A separate policy so it can be left out when no app is in use; count must be
+# known at plan time, hence the boolean next to the ARN list.
+data "aws_iam_policy_document" "sagemaker_mlflow" {
+  statement {
+    sid       = "LogToProjectMlflowApp"
+    actions   = ["sagemaker:CallMlflowAppApi"]
+    resources = var.mlflow_app_arns
+  }
+}
+
+resource "aws_iam_role_policy" "sagemaker_mlflow" {
+  count = var.mlflow_enabled ? 1 : 0
+
+  name   = "mlflow-tracking"
+  role   = aws_iam_role.sagemaker_execution.id
+  policy = data.aws_iam_policy_document.sagemaker_mlflow.json
+}
+
+# =============================================================================
+# MLflow App role
+# =============================================================================
+# The MLflow App assumes this role to read and write its artifact store. It
+# can reach nothing but the mlflow/ prefix of the artifacts bucket. No
+# SageMaker permissions: the app's automatic model registration is off.
+
+data "aws_iam_policy_document" "mlflow_app_assume" {
+  statement {
+    actions = ["sts:AssumeRole"]
+
+    principals {
+      type        = "Service"
+      identifiers = ["sagemaker.amazonaws.com"]
+    }
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:SourceAccount"
+      values   = [var.account_id]
+    }
+  }
+}
+
+resource "aws_iam_role" "mlflow_app" {
+  name               = "${local.name_prefix}-mlflow-app"
+  description        = "MLflow App for ${var.project_name}: artifact store access only"
+  assume_role_policy = data.aws_iam_policy_document.mlflow_app_assume.json
+}
+
+data "aws_iam_policy_document" "mlflow_app" {
+  # Find the bucket's region (S3 clients ask before the first request)
+  statement {
+    sid       = "ArtifactBucketLocation"
+    actions   = ["s3:GetBucketLocation"]
+    resources = [var.artifacts_bucket_arn]
+  }
+
+  # List artifacts, but only under mlflow/ (the UI's artifact browser)
+  statement {
+    sid       = "ListArtifactPrefix"
+    actions   = ["s3:ListBucket"]
+    resources = [var.artifacts_bucket_arn]
+
+    condition {
+      test     = "StringLike"
+      variable = "s3:prefix"
+      values   = ["mlflow/", "mlflow/*"]
+    }
+  }
+
+  # Read, write and delete (when a run is deleted) artifacts under mlflow/
+  statement {
+    sid = "ReadWriteArtifacts"
+    actions = [
+      "s3:GetObject",
+      "s3:PutObject",
+      "s3:DeleteObject",
+      "s3:AbortMultipartUpload",
+    ]
+    resources = ["${var.artifacts_bucket_arn}/mlflow/*"]
+  }
+}
+
+resource "aws_iam_role_policy" "mlflow_app" {
+  name   = "artifact-store"
+  role   = aws_iam_role.mlflow_app.id
+  policy = data.aws_iam_policy_document.mlflow_app.json
+}
+
 # =============================================================================
 # Glue job role
 # =============================================================================
@@ -408,6 +505,15 @@ data "aws_iam_policy_document" "github_actions" {
     sid       = "DescribeProjectModelPackageGroups"
     actions   = ["sagemaker:DescribeModelPackageGroup", "sagemaker:ListTags"]
     resources = ["arn:aws:sagemaker:${var.aws_region}:${var.account_id}:model-package-group/${var.project_name}-*"]
+  }
+
+  # aws_sagemaker_mlflow_app refresh. App ARNs end in a generated ID
+  # (mlflow-app/app-XXXX), not the name, so this cannot be narrowed to the
+  # project's app by name; Describe and ListTags are read-only.
+  statement {
+    sid       = "DescribeMlflowApps"
+    actions   = ["sagemaker:DescribeMlflowApp", "sagemaker:ListTags"]
+    resources = ["arn:aws:sagemaker:${var.aws_region}:${var.account_id}:mlflow-app/*"]
   }
 
   statement {

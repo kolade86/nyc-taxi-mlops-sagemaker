@@ -42,6 +42,7 @@ from sagemaker.core.shapes import (
     S3DataSource,
 )
 from sagemaker.core.workflow.conditions import ConditionGreaterThanOrEqualTo
+from sagemaker.core.workflow.execution_variables import ExecutionVariables
 from sagemaker.core.workflow.functions import Join, JsonGet
 from sagemaker.core.workflow.parameters import (
     ParameterFloat,
@@ -103,6 +104,7 @@ def build_pipeline(
     data_bucket_default: str,
     train_month_default: str,
     test_month_default: str,
+    mlflow_tracking_arn_default: str = "none",
     session: PipelineSession | None = None,
 ) -> Pipeline:
     """Return the pipeline definition.
@@ -124,8 +126,15 @@ def build_pipeline(
     eta = ParameterFloat("Eta", default_value=0.1)
     min_improvement = ParameterFloat("MinImprovement", default_value=0.05)
     git_sha = ParameterString("GitSha", default_value="unknown")
+    # MLflow App ARN (= tracking URI). "none" turns tracking off; tracking
+    # problems never fail the pipeline (see evaluate.py).
+    mlflow_arn = ParameterString("MlflowTrackingArn", default_value=mlflow_tracking_arn_default)
 
-    run_prefix = Join(on="/", values=["s3:/", artifacts_bucket, "pipeline", name])
+    # Every execution writes under its own prefix, so no run overwrites
+    # another's features, model or evaluation.json:
+    #   s3://<artifacts>/pipeline/<name>/<execution id>/{features,models,evaluation}/
+    execution_id = ExecutionVariables.PIPELINE_EXECUTION_ID
+    run_prefix = Join(on="/", values=["s3:/", artifacts_bucket, "pipeline", name, execution_id])
 
     # ---- 1. Features --------------------------------------------------------
     # The whole processed/zone_hourly/ prefix is mounted; features.py reads
@@ -169,6 +178,26 @@ def build_pipeline(
         return step_features.properties.ProcessingOutputConfig.Outputs[channel].S3Output.S3Uri
 
     # ---- 2. Train -----------------------------------------------------------
+    hyperparameters = {
+        # Trip counts are non-negative whole numbers, often zero:
+        # Poisson regression models exactly that kind of target.
+        "objective": "count:poisson",
+        # Early stopping watches the last eval_metric on the validation
+        # channel; MAE is also what the quality gate compares.
+        "eval_metric": "mae",
+        "early_stopping_rounds": 20,
+        # CreateTrainingJob takes every hyperparameter as a string, and
+        # CreatePipeline rejects a numeric parameter in a string field.
+        # The parameters stay Integer/Float (typed and validated in
+        # Studio); .to_string() converts them when the job starts.
+        # tests/test_pipeline_definition.py guards this.
+        "num_round": num_round.to_string(),
+        "max_depth": max_depth.to_string(),
+        "eta": eta.to_string(),
+        "subsample": 0.8,
+        "colsample_bytree": 0.8,
+        "min_child_weight": 5,
+    }
     trainer = ModelTrainer(
         sagemaker_session=session,
         role=role_arn,
@@ -179,26 +208,7 @@ def build_pipeline(
         output_data_config=OutputDataConfig(
             s3_output_path=Join(on="/", values=[run_prefix, "models"])
         ),
-        hyperparameters={
-            # Trip counts are non-negative whole numbers, often zero:
-            # Poisson regression models exactly that kind of target.
-            "objective": "count:poisson",
-            # Early stopping watches the last eval_metric on the validation
-            # channel; MAE is also what the quality gate compares.
-            "eval_metric": "mae",
-            "early_stopping_rounds": 20,
-            # CreateTrainingJob takes every hyperparameter as a string, and
-            # CreatePipeline rejects a numeric parameter in a string field.
-            # The parameters stay Integer/Float (typed and validated in
-            # Studio); .to_string() converts them when the job starts.
-            # tests/test_pipeline_definition.py guards this.
-            "num_round": num_round.to_string(),
-            "max_depth": max_depth.to_string(),
-            "eta": eta.to_string(),
-            "subsample": 0.8,
-            "colsample_bytree": 0.8,
-            "min_child_weight": 5,
-        },
+        hyperparameters=hyperparameters,
     )
     train_args = trainer.train(
         input_data_config=[
@@ -235,6 +245,16 @@ def build_pipeline(
             "--model-dir", f"{PROC}/model",
             "--test-dir", f"{PROC}/test",
             "--output-dir", f"{PROC}/evaluation",
+            # Gate threshold, so evaluate.py can record pass/fail in MLflow
+            "--min-improvement", min_improvement.to_string(),
+            # MLflow run: one per execution, named after the execution ID
+            "--mlflow-tracking-arn", mlflow_arn,
+            "--experiment-name", name,
+            "--run-name", execution_id,
+            "--git-sha", git_sha,
+            "--train-month", train_month,
+            "--test-month", test_month,
+            "--hyperparameters", _hyperparameters_arg(hyperparameters),
         ],
     )
     step_evaluate = ProcessingStep(
@@ -272,7 +292,12 @@ def build_pipeline(
         model_metrics=ModelMetrics(
             model_statistics=MetricsSource(s3_uri=evaluation_uri, content_type="application/json")
         ),
-        customer_metadata_properties={"git_sha": git_sha},
+        customer_metadata_properties={
+            "git_sha": git_sha,
+            # Trace a registered version back to its MLflow run ("none" if
+            # tracking was off or MLflow was unreachable)
+            "mlflow_run_id": report("mlflow.run_id"),
+        },
         description="Zone-hour taxi demand, XGBoost count:poisson",
     )
     step_register = ModelStep(name="Register", step_args=register_args)
@@ -311,7 +336,7 @@ def build_pipeline(
         parameters=[
             data_bucket, train_month, test_month,
             processing_instance, training_instance,
-            num_round, max_depth, eta, min_improvement, git_sha,
+            num_round, max_depth, eta, min_improvement, git_sha, mlflow_arn,
         ],
         steps=[step_features, step_train, step_evaluate, step_gate],
         sagemaker_session=session,
@@ -319,6 +344,12 @@ def build_pipeline(
 
 
 # ---- small helpers ----------------------------------------------------------
+
+
+def _hyperparameters_arg(hyperparameters: dict) -> Join:
+    """"key=value;key=value" for evaluate.py, built from the same dict the
+    training job gets, so MLflow records exactly what was trained with."""
+    return Join(on=";", values=[Join(on="=", values=[k, v]) for k, v in hyperparameters.items()])
 
 
 def _input(input_name, s3_uri, local_path) -> ProcessingInput:

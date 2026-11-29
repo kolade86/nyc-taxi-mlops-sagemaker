@@ -6,8 +6,9 @@ Glue for data preparation, SageMaker for training, deployment and monitoring,
 Terraform for infrastructure and GitHub Actions for CI/CD.
 
 > **Work in progress.** In place: stage 1 (repository skeleton and Terraform
-> base), stage 2 (data ingestion and Glue ETL) and stage 3 (SageMaker
-> Pipeline with a quality gate). Not yet: deployment and monitoring.
+> base), stage 2 (data ingestion and Glue ETL), stage 3 (SageMaker
+> Pipeline with a quality gate) and stage 4 (MLflow tracking). Not yet:
+> deployment and monitoring.
 
 ## Data
 
@@ -47,17 +48,79 @@ zone **24 hours ahead**:
    validation MAE. `NumRound`, `MaxDepth` and `Eta` are pipeline parameters.
 3. **Evaluate** (processing, [evaluate.py](src/pipeline/evaluate.py), same
    XGBoost image): MAE, RMSE and WAPE on the test month for the model and
-   for the baseline "same hour last week" (`lag_168h`) -> `evaluation.json`.
+   for the baseline "same hour last week" (`lag_168h`) -> `evaluation.json`,
+   and one MLflow run for the execution (see below).
 4. **QualityGate**: register only if the model's MAE is at least
    `MinImprovement` (default 5%) below the baseline's; otherwise fail with
    both MAEs in the message.
 5. **Register**: new version in the `<project>-dev-zone-demand` model package
-   group (Terraform), `PendingManualApproval`, with `evaluation.json` as its
-   model metrics and the git commit as `git_sha` metadata.
+   group (Terraform), `PendingManualApproval`, with that execution's
+   `evaluation.json` as its model metrics, and `git_sha` and `mlflow_run_id`
+   as metadata.
+
+Every execution writes its features, model and `evaluation.json` under its
+own prefix, `s3://<artifacts>/pipeline/<pipeline>/<execution id>/`, so runs
+never overwrite each other.
 
 Local run on the real data (stage 2 Glue output, run inside the
 `sagemaker-xgboost:3.2-0` container): model MAE 4.65 vs baseline 5.14
 (9.5% better), WAPE 23.4% vs 25.9%.
+
+## MLflow
+
+Experiment tracking uses a **SageMaker serverless MLflow App**,
+`<project>-dev-mlflow`, created by Terraform each session
+([modules/mlflow](terraform/modules/mlflow/main.tf)). It's serverless, so
+there's nothing to start or stop, and its artifacts go to
+`s3://<artifacts bucket>/mlflow/`. (The sandbox blocks MLflow *tracking
+servers*, but allows Apps.)
+
+The Evaluate step logs **one run per pipeline execution**:
+
+| | |
+|---|---|
+| Experiment | the pipeline name, `<project>-dev-zone-demand` |
+| Run name | the pipeline execution ID |
+| Parameters | hyperparameters, `train_month`, `test_month`, `git_sha`, `gate_min_improvement` |
+| Metrics | `model_*` and `baseline_*` MAE / RMSE / WAPE, `improvement_mae`, `improvement_wape`, `gate_min_improvement`, `gate_passed` (1/0) |
+| Tags | `quality_gate` (passed/failed), `pipeline_execution_id`, `git_sha` |
+| Artifact | `evaluation.json` |
+
+The run ID is written into `evaluation.json` and onto the registered model
+version as `mlflow_run_id`, so a version in the Model Registry leads straight
+back to its run.
+
+Tracking is **best effort**. If MLflow can't be installed in the job or
+reached, Evaluate prints a warning, records `"run_id": "none"` with the reason
+in `evaluation.json`, and the pipeline carries on.
+
+**Open the MLflow UI:** SageMaker Studio > **Applications** > **MLflow** >
+`<project>-dev-mlflow` > **Open**. Or, from the laptop:
+
+```bash
+aws sagemaker create-presigned-mlflow-app-url \
+  --arn "$(terraform -chdir=terraform/environments/dev output -raw mlflow_app_arn)" \
+  --query AuthorizedUrl --output text
+```
+
+**Only the project's app is used automatically.** `run_pipeline.py` reads it
+from `terraform output mlflow_app_arn`. If it's missing or not ready, the
+script stops before uploading or upserting anything and tells you why. It
+never picks another app on its own: a recycled sandbox account can contain
+MLflow Apps left by previous users, and the pipeline must not write to apps
+we didn't create. Your options then:
+
+```bash
+# fix it: rerun apply, then run_pipeline.py again
+terraform -chdir=terraform/environments/dev apply
+
+# or run this execution with tracking disabled
+python scripts/run_pipeline.py --wait --no-mlflow
+
+# or log to an app you choose explicitly; the pipeline role must be allowed first
+terraform -chdir=terraform/environments/dev apply -var mlflow_fallback_app_arn=<ARN>
+python scripts/run_pipeline.py --wait --mlflow-arn <ARN>
+```
 
 ## Sandbox constraints
 
@@ -79,6 +142,7 @@ terraform/
   modules/iam/           SageMaker and Glue roles, GitHub OIDC role
   modules/glue/          zone_hourly Glue job and its script upload
   modules/registry/      SageMaker model package group
+  modules/mlflow/        SageMaker serverless MLflow App
 config/                  data sources and their pinned manifest
 src/glue/                Glue ETL job (zone_hourly.py)
 src/pipeline/            SageMaker pipeline: pipeline.py, features.py, evaluate.py
@@ -104,7 +168,8 @@ aws sts get-caller-identity
 ./terraform/bootstrap-backend.sh
 
 # 4. Create the infrastructure (from the laptop: this also creates the
-#    OIDC role CI uses afterwards, and uploads the Glue script)
+#    OIDC role CI uses afterwards, uploads the Glue script, and creates the
+#    MLflow App, which can take several minutes)
 terraform -chdir=terraform/environments/dev apply
 
 # 5. Point GitHub Actions at the new account
@@ -133,8 +198,16 @@ aws glue get-job-run --job-name "$JOB" --run-id "$RUN_ID" \
 # 9. Check the processed data
 python scripts/check_processed.py
 
-# 10. Upload the step code, upsert the pipeline, run it and follow each step
-#     (about 15-20 minutes; --dry-run prints the definition without AWS)
+# 10. Check the MLflow App is ready (Created). run_pipeline.py checks too,
+#     and stops if it isn't (see MLflow above for the options).
+aws sagemaker describe-mlflow-app \
+  --arn "$(terraform -chdir=terraform/environments/dev output -raw mlflow_app_arn)" \
+  --query '{name:Name,status:Status,mlflow:MlflowVersion}' --output table
+
+# 11. Upload the step code, upsert the pipeline, run it and follow each step
+#     (about 15-20 minutes; --dry-run prints the definition without AWS).
+#     Passes the project's MLflow App ARN in. --no-mlflow disables tracking;
+#     --mlflow-arn ARN uses an app you choose (see MLflow above).
 python scripts/run_pipeline.py --wait
 #     Succeeded = a new model version is waiting for approval:
 aws sagemaker list-model-packages \
@@ -143,6 +216,7 @@ aws sagemaker list-model-packages \
   --output table
 #     Failed at QualityGateFailed = the model did not beat the baseline by
 #     MinImprovement; the message shows both MAEs.
+#     Either way, the run is in MLflow (experiment = pipeline name).
 ```
 
 The repository variables used by CI are `AWS_ACCOUNT_ID`, `AWS_REGION` and

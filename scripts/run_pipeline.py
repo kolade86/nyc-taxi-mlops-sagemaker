@@ -11,6 +11,18 @@ how the terraform binary is chosen; TERRAFORM_BIN overrides it), or from the
 flags. Train and test months default to the months marked train and test in
 config/data.yaml. The current git commit is recorded on the registered model.
 
+MLflow App (tracking URI):
+  default                the project's app (terraform output mlflow_app_arn).
+                         If it is missing or not ready, the script stops and
+                         says why; nothing is upserted or started.
+  --no-mlflow            run with tracking disabled
+  --mlflow-arn ARN       log to another app, only when you choose it. The
+                         pipeline role must be allowed to log to it:
+                         terraform apply -var mlflow_fallback_app_arn=ARN
+The script never picks another app on its own: a recycled sandbox account
+can contain apps left by previous users, and the pipeline must not write to
+apps we didn't create.
+
 What it does in AWS (run it yourself, with the sandbox credentials):
   1. uploads src/pipeline/features.py and evaluate.py to
      s3://<artifacts>/pipeline/code/<content hash>/
@@ -35,6 +47,9 @@ CODE_FILES = ("features.py", "evaluate.py")
 sys.path.insert(0, str(PIPELINE_SRC))
 
 TERMINAL = {"Succeeded", "Failed", "Stopped"}
+MLFLOW_READY = {"Created", "Updated"}
+NO_MLFLOW = "none"
+TF_DEV = "terraform -chdir=terraform/environments/dev"
 
 
 def months_from_config() -> tuple[str | None, str | None]:
@@ -101,6 +116,66 @@ def resolve(args) -> None:
     os.environ.setdefault("AWS_DEFAULT_REGION", args.region)
 
 
+def mlflow_app_from_terraform() -> str:
+    """terraform output mlflow_app_arn, or "" if unset or unreadable."""
+    from tf_output import terraform_output
+
+    try:
+        return terraform_output("mlflow_app_arn")
+    except SystemExit as exc:  # terraform_output exits with a message on failure
+        print(f"WARNING: could not read mlflow_app_arn from terraform output: {exc}")
+        return ""
+
+
+def app_status(sm, arn: str) -> str | None:
+    try:
+        return sm.describe_mlflow_app(Arn=arn)["Status"]
+    except Exception as exc:  # missing app, no permission, bad ARN
+        print(f"WARNING: cannot describe MLflow App {arn}: {exc}")
+        return None
+
+
+class MlflowAppUnavailable(SystemExit):
+    """The project's MLflow App can't be used; stop before touching the pipeline."""
+
+
+def resolve_mlflow(args, sm) -> str:
+    """The MLflow App ARN to pass to the pipeline, or "none".
+
+    Only the project's app (from Terraform) is used by default. Any other app
+    only when given explicitly with --mlflow-arn. Read-only calls.
+    """
+    if args.no_mlflow:
+        print("MLflow tracking disabled for this execution (--no-mlflow).")
+        return NO_MLFLOW
+    if args.mlflow_arn:
+        print(
+            f"MLflow App (explicit --mlflow-arn): {args.mlflow_arn}\n"
+            "  If this is not the project's app, the pipeline role must be allowed to log to it:\n"
+            f"    {TF_DEV} apply -var mlflow_fallback_app_arn={args.mlflow_arn}\n"
+            "  Otherwise the Evaluate step warns and carries on without MLflow."
+        )
+        return args.mlflow_arn
+
+    arn = mlflow_app_from_terraform()
+    if not arn:
+        problem = "No project MLflow App in terraform output (create_mlflow_app = false, or apply did not create it)."
+    else:
+        status = app_status(sm, arn)
+        if status in MLFLOW_READY:
+            print(f"MLflow App: {arn} ({status})")
+            return arn
+        problem = f"Project MLflow App {arn} is not ready (status: {status})."
+    raise MlflowAppUnavailable(
+        f"ERROR: {problem}\n"
+        "Nothing was upserted or started. Options:\n"
+        f"  - create or fix it:          {TF_DEV} apply   (then rerun)\n"
+        "  - run without tracking:      python scripts/run_pipeline.py --no-mlflow\n"
+        "  - use an app you choose:     python scripts/run_pipeline.py --mlflow-arn ARN\n"
+        f"                               after {TF_DEV} apply -var mlflow_fallback_app_arn=ARN"
+    )
+
+
 def build(args, session=None):
     from pipeline import build_pipeline
 
@@ -114,6 +189,7 @@ def build(args, session=None):
         data_bucket_default=args.data_bucket,
         train_month_default=args.train_month,
         test_month_default=args.test_month,
+        mlflow_tracking_arn_default=getattr(args, "mlflow_tracking_arn", NO_MLFLOW),
         session=session,
     )
 
@@ -158,6 +234,8 @@ def main(argv=None) -> int:
     parser.add_argument("--test-month", help="YYYY-MM (default: role test in config/data.yaml)")
     parser.add_argument("--git-sha", help="default: git rev-parse HEAD (+ -dirty)")
     parser.add_argument("--min-improvement", type=float, help="override MinImprovement (default 0.05)")
+    parser.add_argument("--mlflow-arn", help="log to this MLflow App instead of the project's (explicit choice only)")
+    parser.add_argument("--no-mlflow", action="store_true", help="run with MLflow tracking disabled")
     parser.add_argument("--wait", action="store_true", help="follow the execution until it finishes")
     parser.add_argument("--no-start", action="store_true", help="upsert only")
     parser.add_argument("--dry-run", action="store_true", help="print the definition JSON; no AWS calls")
@@ -170,10 +248,13 @@ def main(argv=None) -> int:
     session = make_session(args.region, args.artifacts_bucket)
 
     if args.dry_run:
+        args.mlflow_tracking_arn = NO_MLFLOW if args.no_mlflow else (args.mlflow_arn or "<mlflow_app_arn>")
         print(json.dumps(json.loads(build(args, session).definition()), indent=2))
         return 0
 
     boto_session = session.boto_session
+    sm = boto_session.client("sagemaker")
+    args.mlflow_tracking_arn = resolve_mlflow(args, sm)
     print(f"Pipeline {args.pipeline_name}: train {args.train_month}, test {args.test_month}, git {args.git_sha}")
 
     print("Upload step code:")
@@ -190,11 +271,11 @@ def main(argv=None) -> int:
         "TrainMonth": args.train_month,
         "TestMonth": args.test_month,
         "GitSha": args.git_sha,
+        "MlflowTrackingArn": args.mlflow_tracking_arn,
     }
     if args.min_improvement is not None:
         parameters["MinImprovement"] = args.min_improvement
 
-    sm = boto_session.client("sagemaker")
     started = sm.start_pipeline_execution(
         PipelineName=args.pipeline_name,
         PipelineParameters=[{"Name": k, "Value": str(v)} for k, v in parameters.items()],
