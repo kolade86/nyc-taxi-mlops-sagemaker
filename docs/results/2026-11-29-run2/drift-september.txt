@@ -1,0 +1,11 @@
+Drift check on nyc-taxi-mlops-dev-zone-demand (version 1), window 2026-11-29T18:24 .. 2026-11-29T18:27 UTC
+  1,000 rows from 1,000 requests, compared with 143,780 training rows
+  hour_of_day      distance 0.000  ok      mean 11.36 now vs 11.52 in training
+  day_of_week      distance 0.005  ok      mean 2.98 now vs 3.00 in training
+  is_weekend       distance 0.000  ok      mean 0.27 now vs 0.31 in training
+  PULocationID     distance 0.000  ok      mean 131.71 now vs 132.30 in training
+  lag_24h          distance 0.000  ok      mean 21.32 now vs 16.24 in training
+  lag_168h         distance 0.003  ok      mean 20.16 now vs 16.59 in training
+  rolling_mean_7d  distance 0.046  ok      mean 21.13 now vs 16.47 in training
+  RESULT: no feature reaches 0.1; requests look like the training data
+  report: s3://nyc-taxi-mlops-dev-533267117878-artifacts/monitoring/reports/2026/11/29/20261129T182743Z-ok.json
