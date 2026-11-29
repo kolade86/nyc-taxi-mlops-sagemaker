@@ -1,0 +1,45 @@
+{
+  "regression_metrics": {
+    "mae": {
+      "value": 4.648640050711767
+    },
+    "rmse": {
+      "value": 15.070506836815715
+    },
+    "wape": {
+      "value": 0.23440244811505553
+    }
+  },
+  "baseline_metrics": {
+    "mae": {
+      "value": 5.136517094017094
+    },
+    "rmse": {
+      "value": 16.41489382592039
+    },
+    "wape": {
+      "value": 0.25900309950607764
+    }
+  },
+  "baseline": "same hour last week (lag_168h)",
+  "improvement": {
+    "mae_vs_baseline": 0.09498207333400999,
+    "wape_vs_baseline": 0.09498207333400976
+  },
+  "rows": 187200,
+  "quality_gate": {
+    "min_improvement": 0.05,
+    "passed": true
+  },
+  "run": {
+    "pipeline_execution_id": "fmtrkxsay4w8",
+    "git_sha": "e74c8b0e57712ce58bf0682cda0fd66825cf0748"
+  },
+  "mlflow": {
+    "run_id": "42945ff2ef914aa0a3b9f3454ed8b6ec",
+    "tracking_arn": "arn:aws:sagemaker:us-east-1:637423320324:mlflow-app/app-QG3HKGG6YJ2C",
+    "experiment": "nyc-taxi-mlops-dev-zone-demand",
+    "run_name": "fmtrkxsay4w8",
+    "status": "logged"
+  }
+}
