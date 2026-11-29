@@ -64,3 +64,13 @@ variable "deploy_function_name" {
   description = "Name of the deployment Lambda (for its log group ARN)"
   type        = string
 }
+
+variable "drift_function_name" {
+  description = "Name of the drift-check Lambda (for its log group and the Scheduler's invoke permission)"
+  type        = string
+}
+
+variable "drift_metric_namespace" {
+  description = "CloudWatch namespace the drift Lambda may publish to (and only that one)"
+  type        = string
+}

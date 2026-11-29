@@ -1,53 +1,43 @@
 #!/usr/bin/env python3
-"""Measure feature drift the way Model Monitor's data-quality check does.
+"""Measure feature drift between the training month and other months.
 
     python scripts/drift_analysis.py                          # processed data from S3
     python scripts/drift_analysis.py --processed-dir DIR      # local copy of processed/zone_hourly
 
 Compares the August training features (the model's training + validation
-rows) with September (test month) and January (held-out drift month).
+rows) with September (test month) and January (held-out drift month), using
+the drift distance in src/monitoring/drift.py: the same code the drift Lambda
+runs, and the same distance Model Monitor's data-quality check used (L-inf /
+Kolmogorov-Smirnov, minus a sampling allowance, violation at >= 0.1).
 
-The distance is the one Model Monitor's analyzer (Deequ) uses for numerical
-features: the largest gap between the two cumulative distributions
-(L-infinity, i.e. the Kolmogorov-Smirnov statistic). "Robust" subtracts a
-sampling allowance, 1.8 * sqrt((n + m) / (n * m)), so small samples don't
-trigger false alarms; the default violation threshold is 0.1. Model Monitor
-builds the distributions from KLL sketches, so its numbers can differ
-slightly from these exact ones.
+robust_all treats the whole month as the sample; robust_m1000/m2000 show
+what a drift check would report on 1,000 or 2,000 captured requests from
+that month (a smaller sample gets a bigger allowance).
 """
 
 from __future__ import annotations
 
 import argparse
 import sys
+from pathlib import Path
 
-import numpy as np
 import pandas as pd
 
-from month_features import F, ProcessedData, month_features, training_features
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src" / "monitoring"))
 
-THRESHOLD = 0.1
-C_ALPHA = 1.8  # Deequ's default
+import drift  # noqa: E402
+from month_features import F, ProcessedData, month_features, training_features  # noqa: E402
 
-
-def linf(a, b) -> float:
-    """Max |CDF_a(x) - CDF_b(x)| over all values x."""
-    a, b = np.sort(np.asarray(a, float)), np.sort(np.asarray(b, float))
-    grid = np.union1d(a, b)
-    return float(np.max(np.abs(np.searchsorted(a, grid, "right") / len(a) - np.searchsorted(b, grid, "right") / len(b))))
-
-
-def robust(distance: float, n: int, m: int) -> float:
-    return max(0.0, distance - C_ALPHA * np.sqrt((n + m) / (n * m)))
+THRESHOLD = drift.THRESHOLD
 
 
 def compare(baseline: pd.DataFrame, current: pd.DataFrame, sample_sizes=(1000, 2000)) -> pd.DataFrame:
+    base = {f: drift.Cdf.of(baseline[f]) for f in F.FEATURES}
     rows = []
-    for i, feature in enumerate(F.FEATURES):
-        d = linf(baseline[feature], current[feature])
-        row = {"column": f"_c{i}", "feature": feature, "linf": d, "robust_all": robust(d, len(baseline), len(current))}
+    for r in drift.compare(base, {f: current[f].tolist() for f in F.FEATURES}, F.FEATURES):
+        row = {"column": r["column"], "feature": r["feature"], "linf": r["linf"], "robust_all": r["robust"]}
         for m in sample_sizes:
-            row[f"robust_m{m}"] = robust(d, len(baseline), m)
+            row[f"robust_m{m}"] = drift.robust(r["linf"], base[r["feature"]].n, m)
         rows.append(row)
     return pd.DataFrame(rows)
 

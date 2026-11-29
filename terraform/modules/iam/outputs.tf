@@ -27,3 +27,13 @@ output "deploy_lambda_role_arn" {
   description = "ARN of the role the deployment Lambda runs as"
   value       = aws_iam_role.deploy_lambda.arn
 }
+
+output "drift_lambda_role_arn" {
+  description = "ARN of the role the drift-check Lambda runs as"
+  value       = aws_iam_role.drift_lambda.arn
+}
+
+output "drift_scheduler_role_arn" {
+  description = "ARN of the role EventBridge Scheduler uses to invoke the drift Lambda"
+  value       = aws_iam_role.drift_scheduler.arn
+}

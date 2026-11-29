@@ -63,7 +63,12 @@ output "alerts_topic_arn" {
   value       = module.deploy.alerts_topic_arn
 }
 
-output "drift_alarm_names" {
-  description = "CloudWatch alarms on Model Monitor drift (email via the alerts topic)"
-  value       = module.monitoring.drift_alarm_names
+output "drift_function_name" {
+  description = "Drift-check Lambda (hourly; scripts/run_drift_check.py runs it on demand)"
+  value       = module.monitoring.function_name
+}
+
+output "drift_alarm_name" {
+  description = "CloudWatch alarm on MaxFeatureDrift (email via the alerts topic)"
+  value       = module.monitoring.alarm_name
 }

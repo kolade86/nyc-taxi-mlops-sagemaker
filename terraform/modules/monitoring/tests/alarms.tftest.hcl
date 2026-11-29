@@ -1,74 +1,83 @@
-# Offline test of the drift alarm wiring: a mocked AWS provider, plan only,
+# Offline test of the drift monitor wiring: mocked AWS provider, plan only,
 # no credentials. Run with: terraform -chdir=terraform/modules/monitoring test
 
 mock_provider "aws" {}
 
 variables {
-  endpoint_name    = "nyc-taxi-mlops-dev-zone-demand"
-  alerts_topic_arn = "arn:aws:sns:us-east-1:000000000000:nyc-taxi-mlops-dev-alerts"
-  schedule_names = {
-    hourly   = "nyc-taxi-mlops-dev-zone-demand-data-quality"
-    one_time = "nyc-taxi-mlops-dev-zone-demand-data-quality-now"
-  }
+  function_name         = "nyc-taxi-mlops-dev-drift-check"
+  lambda_role_arn       = "arn:aws:iam::000000000000:role/nyc-taxi-mlops-dev-drift-lambda"
+  scheduler_role_arn    = "arn:aws:iam::000000000000:role/nyc-taxi-mlops-dev-drift-scheduler"
+  source_dir            = "../../../src/monitoring"
+  endpoint_name         = "nyc-taxi-mlops-dev-zone-demand"
+  artifacts_bucket_name = "nyc-taxi-mlops-dev-000000000000-artifacts"
+  metric_namespace      = "nyc-taxi-mlops/drift"
+  alerts_topic_arn      = "arn:aws:sns:us-east-1:000000000000:nyc-taxi-mlops-dev-alerts"
 }
 
-run "one_alarm_per_schedule_to_the_alerts_topic" {
+run "alarm_on_max_feature_drift_to_the_alerts_topic" {
   command = plan
 
   assert {
-    condition     = length(aws_cloudwatch_metric_alarm.drift) == 2
-    error_message = "expected one drift alarm per schedule"
+    condition     = aws_cloudwatch_metric_alarm.drift.namespace == "nyc-taxi-mlops/drift"
+    error_message = "the alarm must watch our custom namespace"
   }
 
   assert {
-    condition     = alltrue([for a in aws_cloudwatch_metric_alarm.drift : a.alarm_actions == toset([var.alerts_topic_arn])])
-    error_message = "every drift alarm must notify the alerts topic"
+    condition     = aws_cloudwatch_metric_alarm.drift.metric_name == "MaxFeatureDrift" && aws_cloudwatch_metric_alarm.drift.statistic == "Maximum" && aws_cloudwatch_metric_alarm.drift.period == 300
+    error_message = "the alarm must watch MaxFeatureDrift (Maximum, 5-minute periods so a check alarms within minutes)"
   }
 
   assert {
-    condition     = alltrue([for a in aws_cloudwatch_metric_alarm.drift : a.threshold == 0.1 && a.comparison_operator == "GreaterThanOrEqualToThreshold"])
-    error_message = "alarm threshold must match Model Monitor's default drift threshold (>= 0.1)"
+    condition     = aws_cloudwatch_metric_alarm.drift.dimensions == tomap({ EndpointName = "nyc-taxi-mlops-dev-zone-demand" })
+    error_message = "the alarm must be for this endpoint (dimension EndpointName only, as the Lambda publishes it)"
   }
 
   assert {
-    condition     = alltrue([for a in aws_cloudwatch_metric_alarm.drift : a.treat_missing_data == "notBreaching"])
-    error_message = "hours without a run must not alarm"
+    condition     = aws_cloudwatch_metric_alarm.drift.threshold == 0.1 && aws_cloudwatch_metric_alarm.drift.comparison_operator == "GreaterThanOrEqualToThreshold"
+    error_message = "drift means a distance >= 0.1"
+  }
+
+  assert {
+    condition     = aws_cloudwatch_metric_alarm.drift.alarm_actions == toset([var.alerts_topic_arn])
+    error_message = "the alarm must notify the alerts topic"
+  }
+
+  assert {
+    condition     = aws_cloudwatch_metric_alarm.drift.treat_missing_data == "notBreaching"
+    error_message = "skipped checks (no drift value) must not alarm"
   }
 }
 
-run "watches_every_feature_of_the_right_endpoint_and_schedule" {
+run "lambda_and_hourly_schedule" {
   command = plan
 
   assert {
-    condition = alltrue([
-      for k, a in aws_cloudwatch_metric_alarm.drift : (
-        toset(flatten([for q in a.metric_query : [for m in q.metric : m.metric_name]])) ==
-        toset([for i in range(7) : "feature_baseline_drift__c${i}"])
-      )
-    ])
-    error_message = "each alarm must watch feature_baseline_drift__c0 .. _c6"
+    condition     = aws_lambda_function.drift.environment[0].variables["METRIC_NAMESPACE"] == aws_cloudwatch_metric_alarm.drift.namespace
+    error_message = "the Lambda must publish to the namespace the alarm watches"
   }
 
   assert {
-    condition = alltrue(flatten([
-      for k, a in aws_cloudwatch_metric_alarm.drift : [
-        for q in a.metric_query : [
-          for m in q.metric : (
-            m.namespace == "/aws/sagemaker/Endpoints/data-metric" &&
-            m.dimensions["EndpointName"] == var.endpoint_name &&
-            m.dimensions["ScheduleName"] == var.schedule_names[k]
-          )
-        ]
-      ]
-    ]))
-    error_message = "metrics must use the documented namespace and this endpoint's schedule dimensions"
+    condition     = aws_lambda_function.drift.environment[0].variables["ENDPOINT_NAME"] == aws_cloudwatch_metric_alarm.drift.dimensions["EndpointName"]
+    error_message = "the Lambda's EndpointName dimension must match the alarm's"
   }
 
   assert {
-    condition = alltrue([
-      for a in aws_cloudwatch_metric_alarm.drift :
-      length([for q in a.metric_query : q if q.return_data == true && q.expression == "MAX([c0, c1, c2, c3, c4, c5, c6])"]) == 1
-    ])
-    error_message = "the alarm must evaluate the maximum drift across all features"
+    condition     = aws_lambda_function.drift.environment[0].variables["MIN_ROWS"] == "500" && aws_lambda_function.drift.environment[0].variables["DRIFT_THRESHOLD"] == "0.1"
+    error_message = "Lambda settings must match the documented minimum rows and threshold"
+  }
+
+  assert {
+    condition     = aws_lambda_function.drift.runtime == "python3.12" && aws_lambda_function.drift.handler == "drift_lambda.handler"
+    error_message = "Python 3.12, handler drift_lambda.handler"
+  }
+
+  assert {
+    condition     = aws_scheduler_schedule.drift.schedule_expression == "cron(5 * * * ? *)"
+    error_message = "the check runs hourly, 5 minutes past the hour"
+  }
+
+  assert {
+    condition     = aws_scheduler_schedule.drift.target[0].role_arn == var.scheduler_role_arn
+    error_message = "the schedule must invoke the Lambda with the scheduler role"
   }
 }
