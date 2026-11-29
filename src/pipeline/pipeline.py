@@ -1,0 +1,325 @@
+"""SageMaker Pipeline: features -> train -> evaluate -> quality gate -> register.
+
+Built with the SageMaker Python SDK v3 (sagemaker-mlops workflow classes).
+This module only builds the pipeline definition; scripts/run_pipeline.py
+uploads the step scripts, upserts the pipeline and starts executions.
+
+    Features (processing, pandas)
+        reads processed/zone_hourly for the train and test months, builds
+        lag features, writes train / validation / test CSVs
+    Train (built-in XGBoost, count:poisson, early stopping on validation)
+    Evaluate (processing, same XGBoost image)
+        MAE / RMSE / WAPE for the model and the "same hour last week"
+        baseline -> evaluation.json
+    QualityGate (condition)
+        model MAE at least MinImprovement (default 5%) below baseline MAE?
+        yes -> Register (model package, PendingManualApproval)
+        no  -> Fail, with both MAEs in the message
+"""
+
+from __future__ import annotations
+
+import os
+
+# SDK v3's ModelTrainer validates the execution role when it is constructed,
+# by calling iam:SimulatePrincipalPolicy against a generic list of actions
+# that assumes broad, account-wide policies. Our role is deliberately scoped
+# (terraform/modules/iam) and could fail that generic check, and building a
+# definition should not need IAM calls at all. Skip the client-side check;
+# SageMaker itself still enforces the role's permissions at run time.
+os.environ.setdefault("SAGEMAKER_VALIDATE_ROLE", "false")
+
+from sagemaker.core import image_uris  # noqa: E402  (after the env setting)
+from sagemaker.core.model_metrics import MetricsSource, ModelMetrics
+from sagemaker.core.processing import ScriptProcessor
+from sagemaker.core.shapes import (
+    Channel,
+    DataSource,
+    ProcessingInput,
+    ProcessingOutput,
+    ProcessingS3Input,
+    ProcessingS3Output,
+    S3DataSource,
+)
+from sagemaker.core.workflow.conditions import ConditionGreaterThanOrEqualTo
+from sagemaker.core.workflow.functions import Join, JsonGet
+from sagemaker.core.workflow.parameters import (
+    ParameterFloat,
+    ParameterInteger,
+    ParameterString,
+)
+from sagemaker.core.workflow.pipeline_context import PipelineSession
+from sagemaker.core.workflow.properties import PropertyFile
+from sagemaker.mlops.workflow.condition_step import ConditionStep
+from sagemaker.mlops.workflow.fail_step import FailStep
+from sagemaker.mlops.workflow.model_step import ModelStep
+from sagemaker.mlops.workflow.pipeline import Pipeline
+from sagemaker.mlops.workflow.steps import ProcessingStep, TrainingStep
+from sagemaker.serve.model_builder import ModelBuilder
+from sagemaker.train.configs import Compute, OutputDataConfig, StoppingCondition
+from sagemaker.train.model_trainer import ModelTrainer
+
+# Newest built-in XGBoost version listed by the SDK. Training, evaluation and
+# the registered model all use this one image, so the model is read back by
+# the same XGBoost version that wrote it.
+XGBOOST_VERSION = "3.2-0"
+
+# Paths inside the processing containers
+PROC = "/opt/ml/processing"
+
+
+def xgboost_image(region: str) -> str:
+    return image_uris.retrieve(framework="xgboost", region=region, version=XGBOOST_VERSION)
+
+
+def build_pipeline(
+    *,
+    name: str,
+    role_arn: str,
+    region: str,
+    artifacts_bucket: str,
+    code_prefix: str,
+    model_package_group: str,
+    data_bucket_default: str,
+    train_month_default: str,
+    test_month_default: str,
+    session: PipelineSession | None = None,
+) -> Pipeline:
+    """Return the pipeline definition.
+
+    code_prefix: S3 URI prefix holding features.py and evaluate.py, uploaded
+    beforehand by run_pipeline.py (so building the definition uploads nothing).
+    """
+    session = session or PipelineSession(default_bucket=artifacts_bucket)
+    image = xgboost_image(region)
+
+    # ---- Parameters: defaults here, overridable per execution ---------------
+    data_bucket = ParameterString("DataBucket", default_value=data_bucket_default)
+    train_month = ParameterString("TrainMonth", default_value=train_month_default)
+    test_month = ParameterString("TestMonth", default_value=test_month_default)
+    processing_instance = ParameterString("ProcessingInstanceType", default_value="ml.m5.large")
+    training_instance = ParameterString("TrainingInstanceType", default_value="ml.m5.large")
+    num_round = ParameterInteger("NumRound", default_value=500)
+    max_depth = ParameterInteger("MaxDepth", default_value=6)
+    eta = ParameterFloat("Eta", default_value=0.1)
+    min_improvement = ParameterFloat("MinImprovement", default_value=0.05)
+    git_sha = ParameterString("GitSha", default_value="unknown")
+
+    run_prefix = Join(on="/", values=["s3:/", artifacts_bucket, "pipeline", name])
+
+    # ---- 1. Features --------------------------------------------------------
+    # The whole processed/zone_hourly/ prefix is mounted; features.py reads
+    # only the TrainMonth and TestMonth partitions from it.
+    features_processor = ScriptProcessor(
+        role=role_arn,
+        image_uri=image,
+        command=["python3"],
+        instance_type=processing_instance,
+        instance_count=1,
+        base_job_name=f"{name}-features",
+        sagemaker_session=session,
+    )
+    features_args = features_processor.run(
+        code=f"{code_prefix}/features.py",
+        inputs=[
+            ProcessingInput(
+                input_name="zone_hourly",
+                s3_input=ProcessingS3Input(
+                    s3_uri=Join(on="/", values=["s3:/", data_bucket, "processed", "zone_hourly"]),
+                    local_path=f"{PROC}/input",
+                    s3_data_type="S3Prefix",
+                    s3_input_mode="File",
+                ),
+            )
+        ],
+        outputs=[
+            _output(name, f"{PROC}/{channel}", Join(on="/", values=[run_prefix, "features", channel]))
+            for channel in ("train", "validation", "test", "test_with_header")
+        ],
+        arguments=[
+            "--input-dir", f"{PROC}/input",
+            "--output-dir", PROC,
+            "--train-month", train_month,
+            "--test-month", test_month,
+        ],
+    )
+    step_features = ProcessingStep(name="Features", step_args=features_args)
+
+    def features_uri(channel: str):
+        return step_features.properties.ProcessingOutputConfig.Outputs[channel].S3Output.S3Uri
+
+    # ---- 2. Train -----------------------------------------------------------
+    trainer = ModelTrainer(
+        sagemaker_session=session,
+        role=role_arn,
+        training_image=image,
+        base_job_name=f"{name}-train",
+        compute=Compute(instance_type=training_instance, instance_count=1, volume_size_in_gb=30),
+        stopping_condition=StoppingCondition(max_runtime_in_seconds=3600),
+        output_data_config=OutputDataConfig(
+            s3_output_path=Join(on="/", values=[run_prefix, "models"])
+        ),
+        hyperparameters={
+            # Trip counts are non-negative whole numbers, often zero:
+            # Poisson regression models exactly that kind of target.
+            "objective": "count:poisson",
+            # Early stopping watches the last eval_metric on the validation
+            # channel; MAE is also what the quality gate compares.
+            "eval_metric": "mae",
+            "early_stopping_rounds": 20,
+            "num_round": num_round,
+            "max_depth": max_depth,
+            "eta": eta,
+            "subsample": 0.8,
+            "colsample_bytree": 0.8,
+            "min_child_weight": 5,
+        },
+    )
+    train_args = trainer.train(
+        input_data_config=[
+            _csv_channel("train", features_uri("train")),
+            _csv_channel("validation", features_uri("validation")),
+        ]
+    )
+    step_train = TrainingStep(name="Train", step_args=train_args)
+    model_data = step_train.properties.ModelArtifacts.S3ModelArtifacts
+
+    # ---- 3. Evaluate --------------------------------------------------------
+    evaluation_report = PropertyFile(
+        name="EvaluationReport", output_name="evaluation", path="evaluation.json"
+    )
+    eval_processor = ScriptProcessor(
+        role=role_arn,
+        image_uri=image,
+        command=["python3"],
+        instance_type=processing_instance,
+        instance_count=1,
+        base_job_name=f"{name}-evaluate",
+        sagemaker_session=session,
+    )
+    eval_args = eval_processor.run(
+        code=f"{code_prefix}/evaluate.py",
+        inputs=[
+            _input("model", model_data, f"{PROC}/model"),
+            _input("test", features_uri("test_with_header"), f"{PROC}/test"),
+        ],
+        outputs=[
+            _output(name, f"{PROC}/evaluation", Join(on="/", values=[run_prefix, "evaluation"]), "evaluation")
+        ],
+        arguments=[
+            "--model-dir", f"{PROC}/model",
+            "--test-dir", f"{PROC}/test",
+            "--output-dir", f"{PROC}/evaluation",
+        ],
+    )
+    step_evaluate = ProcessingStep(
+        name="Evaluate", step_args=eval_args, property_files=[evaluation_report]
+    )
+
+    def report(path: str) -> JsonGet:
+        return JsonGet(step_name=step_evaluate.name, property_file=evaluation_report, json_path=path)
+
+    # ---- 4. Register (only reached if the gate passes) ----------------------
+    evaluation_uri = Join(
+        on="/",
+        values=[
+            step_evaluate.properties.ProcessingOutputConfig.Outputs["evaluation"].S3Output.S3Uri,
+            "evaluation.json",
+        ],
+    )
+    model_builder = ModelBuilder(
+        image_uri=image,
+        s3_model_data_url=model_data,
+        role_arn=role_arn,
+        sagemaker_session=session,
+        # Built-in algorithm image: no inference code to package. Without
+        # this, the deprecated default {"auto": True} sends ModelBuilder down
+        # its code-upload path, which probes S3 while building the definition.
+        dependencies=None,
+    )
+    register_args = model_builder.register(
+        model_package_group_name=model_package_group,
+        content_types=["text/csv"],
+        response_types=["text/csv"],
+        inference_instances=["ml.m5.large"],
+        transform_instances=["ml.m5.large"],
+        approval_status="PendingManualApproval",
+        model_metrics=ModelMetrics(
+            model_statistics=MetricsSource(s3_uri=evaluation_uri, content_type="application/json")
+        ),
+        customer_metadata_properties={"git_sha": git_sha},
+        description="Zone-hour taxi demand, XGBoost count:poisson",
+    )
+    step_register = ModelStep(name="Register", step_args=register_args)
+
+    # ---- 5. Quality gate ----------------------------------------------------
+    # evaluate.py writes improvement = 1 - model_mae / baseline_mae, so
+    # "at least 5% lower MAE" is simply improvement >= 0.05. (Pipeline
+    # conditions can compare values but cannot do arithmetic.)
+    step_fail = FailStep(
+        name="QualityGateFailed",
+        error_message=Join(
+            on=" ",
+            values=[
+                "Model not registered: MAE",
+                report("regression_metrics.mae.value"),
+                "is not at least",
+                min_improvement,
+                "(fraction) below the same-hour-last-week baseline MAE",
+                report("baseline_metrics.mae.value"),
+            ],
+        ),
+    )
+    step_gate = ConditionStep(
+        name="QualityGate",
+        conditions=[
+            ConditionGreaterThanOrEqualTo(
+                left=report("improvement.mae_vs_baseline"), right=min_improvement
+            )
+        ],
+        if_steps=[step_register],
+        else_steps=[step_fail],
+    )
+
+    return Pipeline(
+        name=name,
+        parameters=[
+            data_bucket, train_month, test_month,
+            processing_instance, training_instance,
+            num_round, max_depth, eta, min_improvement, git_sha,
+        ],
+        steps=[step_features, step_train, step_evaluate, step_gate],
+        sagemaker_session=session,
+    )
+
+
+# ---- small helpers ----------------------------------------------------------
+
+
+def _input(input_name, s3_uri, local_path) -> ProcessingInput:
+    return ProcessingInput(
+        input_name=input_name,
+        s3_input=ProcessingS3Input(
+            s3_uri=s3_uri, local_path=local_path, s3_data_type="S3Prefix", s3_input_mode="File"
+        ),
+    )
+
+
+def _output(pipeline_name, local_path, s3_uri, output_name=None) -> ProcessingOutput:
+    return ProcessingOutput(
+        output_name=output_name or local_path.rsplit("/", 1)[-1],
+        s3_output=ProcessingS3Output(s3_uri=s3_uri, local_path=local_path, s3_upload_mode="EndOfJob"),
+    )
+
+
+def _csv_channel(channel_name, s3_uri) -> Channel:
+    """A training channel of headerless CSV, label in the first column."""
+    return Channel(
+        channel_name=channel_name,
+        content_type="text/csv",
+        data_source=DataSource(
+            s3_data_source=S3DataSource(
+                s3_data_type="S3Prefix", s3_uri=s3_uri, s3_data_distribution_type="FullyReplicated"
+            )
+        ),
+    )

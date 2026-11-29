@@ -1,5 +1,8 @@
 import sys
 from pathlib import Path
 
-# scripts/ is not a package; make its modules importable in tests
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+ROOT = Path(__file__).resolve().parent.parent
+
+# scripts/ and src/pipeline/ are not packages; make their modules importable
+sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(ROOT / "src" / "pipeline"))

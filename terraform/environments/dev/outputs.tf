@@ -28,6 +28,16 @@ output "glue_zone_hourly_job_name" {
   value       = module.glue.zone_hourly_job_name
 }
 
+output "model_package_group_name" {
+  description = "SageMaker model package group the pipeline registers into"
+  value       = module.registry.model_package_group_name
+}
+
+output "pipeline_name" {
+  description = "Name scripts/run_pipeline.py gives the SageMaker pipeline"
+  value       = local.zone_demand_name
+}
+
 output "github_actions_role_arn" {
   description = "Role GitHub Actions assumes via OIDC"
   value       = module.iam.github_actions_role_arn
