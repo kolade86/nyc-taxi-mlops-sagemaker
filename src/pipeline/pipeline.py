@@ -72,6 +72,26 @@ def xgboost_image(region: str) -> str:
     return image_uris.retrieve(framework="xgboost", region=region, version=XGBOOST_VERSION)
 
 
+# SDK defaults config with telemetry turned off. Passing it to the session
+# also means no user/admin SDK config files are picked up, so a definition
+# depends only on this code.
+SDK_CONFIG = {
+    "SchemaVersion": "1.0",
+    "SageMaker": {"PythonSDK": {"Modules": {"TelemetryOptOut": True}}},
+}
+
+
+def make_session(region: str, artifacts_bucket: str) -> PipelineSession:
+    """PipelineSession for this region, artifacts bucket as default bucket."""
+    import boto3
+
+    return PipelineSession(
+        boto_session=boto3.Session(region_name=region),
+        default_bucket=artifacts_bucket,
+        sagemaker_config=SDK_CONFIG,
+    )
+
+
 def build_pipeline(
     *,
     name: str,
@@ -90,7 +110,7 @@ def build_pipeline(
     code_prefix: S3 URI prefix holding features.py and evaluate.py, uploaded
     beforehand by run_pipeline.py (so building the definition uploads nothing).
     """
-    session = session or PipelineSession(default_bucket=artifacts_bucket)
+    session = session or make_session(region, artifacts_bucket)
     image = xgboost_image(region)
 
     # ---- Parameters: defaults here, overridable per execution ---------------
@@ -167,9 +187,14 @@ def build_pipeline(
             # channel; MAE is also what the quality gate compares.
             "eval_metric": "mae",
             "early_stopping_rounds": 20,
-            "num_round": num_round,
-            "max_depth": max_depth,
-            "eta": eta,
+            # CreateTrainingJob takes every hyperparameter as a string, and
+            # CreatePipeline rejects a numeric parameter in a string field.
+            # The parameters stay Integer/Float (typed and validated in
+            # Studio); .to_string() converts them when the job starts.
+            # tests/test_pipeline_definition.py guards this.
+            "num_round": num_round.to_string(),
+            "max_depth": max_depth.to_string(),
+            "eta": eta.to_string(),
             "subsample": 0.8,
             "colsample_bytree": 0.8,
             "min_child_weight": 5,

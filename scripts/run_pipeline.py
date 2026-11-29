@@ -164,21 +164,16 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     resolve(args)
 
-    if args.dry_run:
-        import boto3
-        from sagemaker.core.workflow.pipeline_context import PipelineSession
+    # Telemetry is turned off in the session's SDK config (pipeline.SDK_CONFIG)
+    from pipeline import make_session
 
-        session = PipelineSession(
-            boto_session=boto3.Session(region_name=args.region), default_bucket=args.artifacts_bucket
-        )
+    session = make_session(args.region, args.artifacts_bucket)
+
+    if args.dry_run:
         print(json.dumps(json.loads(build(args, session).definition()), indent=2))
         return 0
 
-    import boto3
-    from sagemaker.core.workflow.pipeline_context import PipelineSession
-
-    boto_session = boto3.Session(region_name=args.region)
-    session = PipelineSession(boto_session=boto_session, default_bucket=args.artifacts_bucket)
+    boto_session = session.boto_session
     print(f"Pipeline {args.pipeline_name}: train {args.train_month}, test {args.test_month}, git {args.git_sha}")
 
     print("Upload step code:")
