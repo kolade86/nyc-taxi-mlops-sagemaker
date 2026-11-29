@@ -7,8 +7,8 @@ Terraform for infrastructure and GitHub Actions for CI/CD.
 
 > **Work in progress.** In place: stage 1 (repository skeleton and Terraform
 > base), stage 2 (data ingestion and Glue ETL), stage 3 (SageMaker
-> Pipeline with a quality gate) and stage 4 (MLflow tracking). Not yet:
-> deployment and monitoring.
+> Pipeline with a quality gate), stage 4 (MLflow tracking) and stage 5
+> (approval-triggered deployment). Not yet: model monitoring.
 
 ## Data
 
@@ -122,6 +122,44 @@ terraform -chdir=terraform/environments/dev apply -var mlflow_fallback_app_arn=<
 python scripts/run_pipeline.py --wait --mlflow-arn <ARN>
 ```
 
+## Deployment
+
+Approving a model version **is** the deployment trigger. Nothing is deployed
+until a person approves it.
+
+```
+approve_model.py ──► Model Registry: version N -> Approved
+                         │  (SageMaker emits "Model Package State Change")
+                         ▼
+                     EventBridge rule (this group, Approved only)
+                         ▼
+                     Lambda <project>-dev-deploy-endpoint   (src/deploy/deploy_endpoint.py)
+                         ├─ re-reads version N: really Approved, our group?
+                         ├─ already serving N? -> nothing to do
+                         ├─ model          <endpoint>-vN
+                         ├─ endpoint config <endpoint>-vN-<UTC time>: ml.m5.large x1,
+                         │                  data capture 100% in+out -> s3://<artifacts>/datacapture/
+                         └─ create endpoint <project>-dev-zone-demand, or update it to the new config
+```
+
+- **Idempotent:** a repeated event for the version already deployed changes
+  nothing, and every decision is a JSON log line in
+  `/aws/lambda/<project>-dev-deploy-endpoint`.
+- **Retries and alerts:** if the Lambda fails (for example the endpoint is still updating
+  from a previous approval), it's retried. A CloudWatch alarm on Lambda
+  errors emails the `<project>-dev-alerts` SNS topic, which stage 6 reuses
+  for Model Monitor.
+- **Data capture** is on from the first deployment, so stage 6 has real traffic
+  to compare against the training data.
+- **Updates:** an endpoint update switches traffic to the new version without downtime.
+- **Not in Terraform:** the endpoint, its configs and models are created by the Lambda, so
+  `terraform destroy` doesn't remove them. `scripts/delete_endpoint.py`
+  does, touching only names with this project's prefix.
+
+`alert_email` has no default. Put it in `terraform/environments/dev/terraform.tfvars`
+(Git-ignored; see `terraform.tfvars.example`) and click the confirmation
+link AWS emails after the first apply.
+
 ## Sandbox constraints
 
 Everything runs in a throwaway Pluralsight AWS sandbox that lasts at most
@@ -143,10 +181,14 @@ terraform/
   modules/glue/          zone_hourly Glue job and its script upload
   modules/registry/      SageMaker model package group
   modules/mlflow/        SageMaker serverless MLflow App
+  modules/deploy/        approval rule, deployment Lambda, alerts topic and alarm
 config/                  data sources and their pinned manifest
 src/glue/                Glue ETL job (zone_hourly.py)
 src/pipeline/            SageMaker pipeline: pipeline.py, features.py, evaluate.py
-scripts/                 ingest_data.py, check_processed.py, run_pipeline.py
+src/deploy/              deployment Lambda (deploy_endpoint.py)
+scripts/                 ingest_data.py, check_processed.py, run_pipeline.py,
+                         approve_model.py, watch_endpoint.py, invoke_endpoint.py,
+                         delete_endpoint.py
 tests/                   pytest
 data/                    local data, never committed
 docs/                    design notes
@@ -168,8 +210,11 @@ aws sts get-caller-identity
 ./terraform/bootstrap-backend.sh
 
 # 4. Create the infrastructure (from the laptop: this also creates the
-#    OIDC role CI uses afterwards, uploads the Glue script, and creates the
-#    MLflow App, which can take several minutes)
+#    OIDC role CI uses afterwards, uploads the Glue script, creates the
+#    MLflow App, which can take several minutes, and the deployment rule).
+#    Needs alert_email in terraform/environments/dev/terraform.tfvars
+#    (first time: cp terraform.tfvars.example terraform.tfvars and edit it).
+#    Then confirm the subscription email AWS sends.
 terraform -chdir=terraform/environments/dev apply
 
 # 5. Point GitHub Actions at the new account
@@ -217,6 +262,22 @@ aws sagemaker list-model-packages \
 #     Failed at QualityGateFailed = the model did not beat the baseline by
 #     MinImprovement; the message shows both MAEs.
 #     Either way, the run is in MLflow (experiment = pipeline name).
+
+# 12. Review and approve the newest pending version. Shows the gate metrics,
+#     git SHA and MLflow run ID, then asks; approval triggers deployment.
+python scripts/approve_model.py
+
+# 13. Follow the deployment until the endpoint serves that version
+#     (first deployment about 5-10 minutes)
+python scripts/watch_endpoint.py --version <N printed by approve_model.py>
+
+# 14. Send September test rows and compare predictions with actual trips
+#     (each call is captured under s3://<artifacts>/datacapture/)
+python scripts/invoke_endpoint.py --rows 10
+
+# Before the session ends (optional, the sandbox is wiped anyway): delete the
+# endpoint, its configs and models (Terraform doesn't own them)
+python scripts/delete_endpoint.py
 ```
 
 The repository variables used by CI are `AWS_ACCOUNT_ID`, `AWS_REGION` and

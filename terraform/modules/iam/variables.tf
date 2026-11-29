@@ -54,3 +54,13 @@ variable "mlflow_app_arns" {
   type        = list(string)
   default     = []
 }
+
+variable "endpoint_name" {
+  description = "SageMaker endpoint the deployment Lambda manages; models and configs are named <endpoint>-..."
+  type        = string
+}
+
+variable "deploy_function_name" {
+  description = "Name of the deployment Lambda (for its log group ARN)"
+  type        = string
+}

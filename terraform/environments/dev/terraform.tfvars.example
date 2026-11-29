@@ -4,3 +4,7 @@
 
 project_name = "nyc-taxi-mlops"
 aws_region   = "us-east-1"
+
+# Required, no default: where alerts are emailed (confirm the subscription
+# email AWS sends after the first apply)
+alert_email = "you@example.com"

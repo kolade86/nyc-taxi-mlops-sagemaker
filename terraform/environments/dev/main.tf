@@ -19,6 +19,11 @@ locals {
   # mlflow_fallback_app_arn is set; see variables.tf)
   mlflow_app_name = "${var.project_name}-${local.environment}-mlflow"
   mlflow_app_arns = compact(concat(module.mlflow[*].app_arn, [var.mlflow_fallback_app_arn]))
+
+  # Deployment: the endpoint shares the pipeline's name; the Lambda names
+  # models and configs after it
+  endpoint_name        = local.zone_demand_name
+  deploy_function_name = "${var.project_name}-${local.environment}-deploy-endpoint"
 }
 
 data "aws_caller_identity" "current" {}
@@ -47,6 +52,9 @@ module "iam" {
 
   mlflow_enabled  = var.create_mlflow_app || var.mlflow_fallback_app_arn != ""
   mlflow_app_arns = local.mlflow_app_arns
+
+  endpoint_name        = local.endpoint_name
+  deploy_function_name = local.deploy_function_name
 }
 
 module "glue" {
@@ -74,4 +82,19 @@ module "mlflow" {
   name               = local.mlflow_app_name
   artifact_store_uri = "s3://${module.storage.artifacts_bucket_name}/mlflow/"
   role_arn           = module.iam.mlflow_app_role_arn
+}
+
+module "deploy" {
+  source = "../../modules/deploy"
+
+  project_name                 = var.project_name
+  environment                  = local.environment
+  function_name                = local.deploy_function_name
+  lambda_role_arn              = module.iam.deploy_lambda_role_arn
+  lambda_source_path           = "${path.root}/../../../src/deploy/deploy_endpoint.py"
+  endpoint_name                = local.endpoint_name
+  model_package_group_name     = module.registry.model_package_group_name
+  sagemaker_execution_role_arn = module.iam.sagemaker_execution_role_arn
+  data_capture_s3_uri          = "s3://${module.storage.artifacts_bucket_name}/datacapture/"
+  alert_email                  = var.alert_email
 }
