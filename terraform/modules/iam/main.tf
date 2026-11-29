@@ -157,7 +157,10 @@ data "aws_iam_policy_document" "glue_job" {
     resources = ["${var.artifacts_bucket_arn}/scripts/glue/*"]
   }
 
-  # Get and Delete too, so a job can overwrite its own output partitions
+  # Get and Delete too, so a job can overwrite its own output partitions.
+  # Dynamic partition overwrite deletes the old files of each month it
+  # rewrites and moves new ones out of a staging folder; all of that happens
+  # under processed/zone_hourly/, so processed/* covers every delete it does.
   statement {
     sid = "WriteProcessed"
     actions = [
@@ -167,6 +170,19 @@ data "aws_iam_policy_document" "glue_job" {
       "s3:AbortMultipartUpload",
     ]
     resources = ["${var.data_bucket_arn}/processed/*"]
+  }
+
+  # S3 has no real folders. When Glue's S3 filesystem (EMRFS) writes to a
+  # "folder", it creates an empty marker object named "<folder>_$folder$" next
+  # to it, and deletes markers again once the folder has real content. Markers
+  # inside processed/ (e.g. processed/zone_hourly_$folder$) are covered by
+  # processed/* above; the one for processed/ itself sits at the bucket root
+  # as "processed_$folder$", so it needs this exact key. Nothing else at the
+  # root is writable.
+  statement {
+    sid       = "ProcessedFolderMarker"
+    actions   = ["s3:PutObject", "s3:DeleteObject"]
+    resources = ["${var.data_bucket_arn}/processed_$folder$"]
   }
 
   # Also granted by AWSGlueServiceRole; stated here so the role keeps its logs

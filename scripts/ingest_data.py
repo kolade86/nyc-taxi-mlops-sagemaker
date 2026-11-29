@@ -26,7 +26,6 @@ import csv
 import hashlib
 import json
 import os
-import subprocess
 import sys
 import tempfile
 import urllib.request
@@ -38,7 +37,6 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = REPO_ROOT / "config" / "data.yaml"
 MANIFEST_PATH = REPO_ROOT / "config" / "data-manifest.json"
 DATA_DIR = REPO_ROOT / "data"
-TF_DIR = REPO_ROOT / "terraform" / "environments" / "dev"
 
 CHUNK = 1024 * 1024
 
@@ -206,17 +204,13 @@ def download(src: SourceFile) -> None:
 
 
 def bucket_from_terraform() -> str:
-    """Read the data bucket name from terraform output (needs state access)."""
-    cmd = ["terraform", f"-chdir={TF_DIR}", "output", "-raw", "data_bucket_name"]
-    try:
-        result = subprocess.run(cmd, capture_output=True, text=True, check=True)
-    except (OSError, subprocess.CalledProcessError) as exc:
-        detail = getattr(exc, "stderr", "") or str(exc)
-        sys.exit(
-            "Could not read data_bucket_name from terraform output. Run terraform "
-            f"apply first, or pass --bucket.\n{detail.strip()}"
-        )
-    return result.stdout.strip()
+    """Read the data bucket name from terraform output (needs state access).
+
+    See tf_output.py for how the terraform binary is chosen (TERRAFORM_BIN).
+    """
+    from tf_output import terraform_output
+
+    return terraform_output("data_bucket_name")
 
 
 def upload(src: SourceFile, sha256: str, bucket: str, s3) -> None:

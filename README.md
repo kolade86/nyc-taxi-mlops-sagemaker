@@ -119,6 +119,11 @@ The repository variables used by CI are `AWS_ACCOUNT_ID`, `AWS_REGION` and
 pytest
 ```
 
+## Known issues
+
+- Glue (EMRFS) writes a `processed_$folder$` marker object at the bucket root next to `processed/`; the Glue role allows Put/Delete on that exact key only.
+- On Windows, Python can pick up a different `terraform.exe` from `C:\Windows\System32` than your shell does; the scripts use the one on PATH, or set `TERRAFORM_BIN=/path/to/terraform` (or pass `--bucket`).
+
 ## License
 
 MIT, see [LICENSE](LICENSE).
