@@ -42,3 +42,15 @@ variable "model_package_group_name" {
   description = "Model package group the SageMaker pipeline registers models into"
   type        = string
 }
+
+variable "mlflow_enabled" {
+  description = "Give the SageMaker execution role MLflow App access (known at plan time, unlike the app ARN)"
+  type        = bool
+  default     = true
+}
+
+variable "mlflow_app_arns" {
+  description = "MLflow App ARNs the SageMaker execution role may log to: the project's app and, if set, one app chosen explicitly"
+  type        = list(string)
+  default     = []
+}

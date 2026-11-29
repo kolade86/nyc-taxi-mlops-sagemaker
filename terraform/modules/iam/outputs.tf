@@ -17,3 +17,8 @@ output "github_oidc_provider_arn" {
   description = "ARN of the GitHub OIDC identity provider"
   value       = aws_iam_openid_connect_provider.github.arn
 }
+
+output "mlflow_app_role_arn" {
+  description = "ARN of the role the MLflow App uses for its artifact store"
+  value       = aws_iam_role.mlflow_app.arn
+}

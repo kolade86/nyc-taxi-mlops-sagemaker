@@ -20,3 +20,20 @@ variable "github_repo" {
   type        = string
   default     = "kolade86/nyc-taxi-mlops-sagemaker"
 }
+
+variable "create_mlflow_app" {
+  description = "Create the project's MLflow App (<project>-dev-mlflow). Set false if creation fails in a sandbox; then run the pipeline with --no-mlflow, or with --mlflow-arn plus mlflow_fallback_app_arn."
+  type        = bool
+  default     = true
+}
+
+variable "mlflow_fallback_app_arn" {
+  description = "ARN of another MLflow App the pipeline role may log to, for when you pass the same ARN to run_pipeline.py --mlflow-arn. Never picked automatically. Empty = none."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = var.mlflow_fallback_app_arn == "" || can(regex("^arn:aws:sagemaker:[a-z0-9-]+:[0-9]{12}:mlflow-app/", var.mlflow_fallback_app_arn))
+    error_message = "mlflow_fallback_app_arn must be empty or an MLflow App ARN (arn:aws:sagemaker:<region>:<account>:mlflow-app/...)."
+  }
+}

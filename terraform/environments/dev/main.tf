@@ -14,6 +14,11 @@ locals {
 
   # Model package group and SageMaker pipeline share this name
   zone_demand_name = "${var.project_name}-${local.environment}-zone-demand"
+
+  # MLflow: the project's app, plus an app you chose explicitly (only if
+  # mlflow_fallback_app_arn is set; see variables.tf)
+  mlflow_app_name = "${var.project_name}-${local.environment}-mlflow"
+  mlflow_app_arns = compact(concat(module.mlflow[*].app_arn, [var.mlflow_fallback_app_arn]))
 }
 
 data "aws_caller_identity" "current" {}
@@ -39,6 +44,9 @@ module "iam" {
   github_repo          = var.github_repo
 
   model_package_group_name = local.zone_demand_name
+
+  mlflow_enabled  = var.create_mlflow_app || var.mlflow_fallback_app_arn != ""
+  mlflow_app_arns = local.mlflow_app_arns
 }
 
 module "glue" {
@@ -57,4 +65,13 @@ module "registry" {
   source = "../../modules/registry"
 
   model_package_group_name = local.zone_demand_name
+}
+
+module "mlflow" {
+  source = "../../modules/mlflow"
+  count  = var.create_mlflow_app ? 1 : 0
+
+  name               = local.mlflow_app_name
+  artifact_store_uri = "s3://${module.storage.artifacts_bucket_name}/mlflow/"
+  role_arn           = module.iam.mlflow_app_role_arn
 }

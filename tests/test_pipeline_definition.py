@@ -49,13 +49,18 @@ def parameter_types(definition):
 
 
 def is_string_typed(value, types) -> bool:
-    """A string literal, a Join (always a string), or a String parameter."""
+    """A string literal, a Join (always a string), a String parameter, the
+    execution ID, or a JsonGet of a value evaluate.py writes as a string."""
     if isinstance(value, str):
         return True
-    if isinstance(value, dict) and set(value) == {"Std:Join"}:
+    if isinstance(value, dict) and set(value) in ({"Std:Join"}, {"Std:JsonGet"}):
         return True
-    if isinstance(value, dict) and set(value) == {"Get"} and value["Get"].startswith("Parameters."):
-        return types[value["Get"].split(".", 1)[1]] == "String"
+    if isinstance(value, dict) and set(value) == {"Get"}:
+        ref = value["Get"]
+        if ref == "Execution.PipelineExecutionId":
+            return True
+        if ref.startswith("Parameters."):
+            return types[ref.split(".", 1)[1]] == "String"
     return False
 
 
@@ -106,3 +111,50 @@ def test_gate_compares_numbers(definition):
     assert condition["Type"] == "GreaterThanOrEqualTo"
     assert condition["RightValue"] == {"Get": "Parameters.MinImprovement"}
     assert parameter_types(definition)["MinImprovement"] == "Float"
+
+
+# ---- stage 4: MLflow and per-execution outputs ---------------------------------
+
+
+def test_mlflow_tracking_arn_parameter(definition):
+    params = {p["Name"]: p for p in definition["Parameters"]}
+    assert params["MlflowTrackingArn"]["Type"] == "String"
+    assert params["MlflowTrackingArn"]["DefaultValue"] == "none"  # tracking off unless given
+
+
+def test_evaluate_gets_mlflow_arguments(definition):
+    args = step(definition, "Evaluate")["Arguments"]["AppSpecification"]["ContainerArguments"]
+    pairs = dict(zip(args[::2], args[1::2]))
+    assert pairs["--mlflow-tracking-arn"] == {"Get": "Parameters.MlflowTrackingArn"}
+    assert pairs["--run-name"] == {"Get": "Execution.PipelineExecutionId"}
+    assert pairs["--experiment-name"] == "test-zone-demand"
+    assert pairs["--git-sha"] == {"Get": "Parameters.GitSha"}
+    assert pairs["--train-month"] == {"Get": "Parameters.TrainMonth"}
+    hp = json.dumps(pairs["--hyperparameters"])
+    for name in ("objective", "num_round", "max_depth", "eta", "Parameters.NumRound", "Parameters.Eta"):
+        assert name in hp
+
+
+def test_register_records_mlflow_run_id(definition):
+    meta = step(definition, "Register")["Arguments"]["CustomerMetadataProperties"]
+    assert meta["git_sha"] == {"Get": "Parameters.GitSha"}
+    assert meta["mlflow_run_id"]["Std:JsonGet"]["Path"] == "mlflow.run_id"
+
+
+def test_step_outputs_are_per_execution(definition):
+    """Every S3 output path contains the execution ID, so runs never overwrite each other."""
+    outputs = []
+    for name in ("Features", "Evaluate"):
+        for out in step(definition, name)["Arguments"]["ProcessingOutputConfig"]["Outputs"]:
+            outputs.append((name, out["OutputName"], out["S3Output"]["S3Uri"]))
+    outputs.append(("Train", "model", step(definition, "Train")["Arguments"]["OutputDataConfig"]["S3OutputPath"]))
+    for step_name, output_name, uri in outputs:
+        assert "Execution.PipelineExecutionId" in json.dumps(uri), (step_name, output_name, uri)
+
+
+def test_model_metrics_point_at_this_runs_evaluation(definition):
+    """ModelMetrics uses the Evaluate step's own output URI (per execution), not a fixed path."""
+    stats = step(definition, "Register")["Arguments"]["ModelMetrics"]["ModelQuality"]["Statistics"]
+    values = stats["S3Uri"]["Std:Join"]["Values"]
+    assert values[0] == {"Get": "Steps.Evaluate.ProcessingOutputConfig.Outputs['evaluation'].S3Output.S3Uri"}
+    assert values[1] == "evaluation.json"

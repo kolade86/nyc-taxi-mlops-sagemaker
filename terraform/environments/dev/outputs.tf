@@ -38,6 +38,11 @@ output "pipeline_name" {
   value       = local.zone_demand_name
 }
 
+output "mlflow_app_arn" {
+  description = "MLflow App ARN (tracking URI) for the pipeline; empty when create_mlflow_app = false"
+  value       = try(module.mlflow[0].app_arn, "")
+}
+
 output "github_actions_role_arn" {
   description = "Role GitHub Actions assumes via OIDC"
   value       = module.iam.github_actions_role_arn
