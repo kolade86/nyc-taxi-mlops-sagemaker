@@ -48,6 +48,27 @@ small files, and lets the same `drift.py` run unchanged in the Lambda, in
 - At 500 rows, January-level drift was flagged in 100% of simulated runs and
   September in none (table below).
 
+**Metric timestamps.** All drift metrics are stamped with the time the check
+**runs** (UTC). The window it analysed is in the JSON report (`window`,
+`checked_at`), in the report's file name, and in the log line. The alarm uses
+5-minute periods and 1 evaluation period, so a point stamped with an earlier
+window time would never be evaluated. Stamping with the check time means a
+manual check of an older window alarms within a minute or two, just like an
+hourly one. A unit test guards this.
+
+Reading the times when checking an alarm:
+- **The time in the alarm's state reason** (e.g. "… (29/11/26 18:32:00) was
+  greater than or equal to the threshold") is the **start of the 5-minute
+  evaluation period** that contains the datapoint, not the datapoint's own
+  timestamp.
+- **The CLI and console** may show alarm history in local time, so
+  `13:37:57` there can be `18:37:57` UTC.
+
+For example, in the first AWS demo the January check ran at 18:36:26 UTC
+(datapoint 0.19 stamped 18:36). The alarm reason named the period starting
+18:32:00, the alarm went OK → ALARM at 18:37:57 UTC, and the SNS action ran at
+the same moment.
+
 Reproduce the analysis with `python scripts/drift_analysis.py` (reads
 `processed/zone_hourly/` from S3) or `--processed-dir <local copy>`. Numbers
 below are from 2026-11-29, on the processed data in S3. A local copy of the Glue
