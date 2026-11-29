@@ -1,8 +1,206 @@
 # Runbook
 
-Operational notes for the sandbox. The per-session setup steps are in the
-README ("Per-session start-up"); this file covers things you look at or clean
-up along the way.
+How to run the project in a Pluralsight AWS sandbox, step by step. The
+[README](../README.md) gives the overview; the drift analysis is in
+[monitoring.md](monitoring.md).
+
+Contents:
+1. Per-session start-up
+2. Pipeline and MLflow
+3. Deployment
+4. Drift demo
+5. CI/CD setup
+6. SageMaker Studio (viewing only)
+7. Known issues
+
+Each sandbox lasts at most 8 hours and is a new AWS account. Nothing
+account-specific is hardcoded: Terraform looks up the account ID with
+`aws_caller_identity`, and bucket names include it.
+
+## Per-session start-up
+
+```bash
+# 1. Credentials for the new sandbox, and confirm the account
+aws configure
+aws sts get-caller-identity
+
+# 2. State bucket, backend.hcl and terraform init (asks you to confirm the account)
+./terraform/bootstrap-backend.sh
+
+# 3. Create the infrastructure, from the laptop: this also creates the GitHub
+#    OIDC provider and CI roles, uploads the Glue script, creates the MLflow
+#    App (several minutes) and the deployment and drift resources.
+#    Needs alert_email in terraform/environments/dev/terraform.tfvars
+#    (first time: cp terraform.tfvars.example terraform.tfvars and edit it).
+#    Then confirm the subscription email AWS sends.
+terraform -chdir=terraform/environments/dev apply
+
+# 4. Point GitHub Actions at the new account
+gh variable set AWS_ACCOUNT_ID --body "<account id printed above>"
+
+# 5. Python environment (first time on this laptop only)
+python -m venv .venv
+source .venv/Scripts/activate        # Git Bash; .venv/bin/activate elsewhere
+pip install -r requirements-dev.txt
+
+# 6. Download (only if not already in data/), verify against the manifest,
+#    upload to raw/. --dry-run shows the plan without touching AWS.
+python scripts/ingest_data.py
+
+# 7. Run the Glue job (a few minutes) and wait for SUCCEEDED
+JOB=$(terraform -chdir=terraform/environments/dev output -raw glue_zone_hourly_job_name)
+RUN_ID=$(aws glue start-job-run --job-name "$JOB" --query JobRunId --output text)
+aws glue get-job-run --job-name "$JOB" --run-id "$RUN_ID" \
+  --query 'JobRun.{state:JobRunState,seconds:ExecutionTime,error:ErrorMessage}' \
+  --output table
+#    Repeat until SUCCEEDED. Per-filter row counts are in the run's output log.
+#    Reprocess specific months only:
+#    aws glue start-job-run --job-name "$JOB" --arguments '{"--months":"2026-01"}'
+
+# 8. Check the processed data
+python scripts/check_processed.py
+
+# 9. Run the pipeline (about 10 minutes) and follow each step. Or trigger
+#    "Run Pipeline" in GitHub Actions (see CI/CD setup).
+python scripts/run_pipeline.py --wait
+
+# 10. Review and approve the newest pending version (the human gate);
+#     approval triggers deployment
+python scripts/approve_model.py
+
+# 11. Follow the deployment until the endpoint serves that version (5-10 min)
+python scripts/watch_endpoint.py --version <N printed by approve_model.py>
+
+# 12. Send September test rows and compare predictions with actual trips
+python scripts/invoke_endpoint.py --rows 10
+python scripts/invoke_endpoint.py --zone 161 --start "2026-09-15 07:00" --rows 6   # Midtown rush hour
+
+# 13. Drift baseline for the deployed version (rerun after each approval), then
+#     the drift demo below
+python scripts/setup_drift_baseline.py
+
+# Before the session ends (optional; the sandbox is wiped anyway): delete the
+# endpoint, its configs and models (Terraform doesn't own them)
+python scripts/delete_endpoint.py
+```
+
+Rough durations per step, from the sandbox runs:
+
+| Step | Takes |
+|---|---|
+| 2. Bootstrap the state bucket | under a minute |
+| 3. `terraform apply` (includes the MLflow App) | about 5 min |
+| 6. Ingest (download about 190 MB once, verify, upload) | a few minutes |
+| 7. Glue job | 2–3 min of run time (139 s measured), plus start-up |
+| 9. Pipeline | about 10 min (10 min 9 s and 10 min 21 s measured) |
+| 11. First deployment to InService | 5–10 min |
+| 13. Drift baseline | under a minute |
+| Drift demo (below) | about 25 min |
+
+## Pipeline and MLflow
+
+**What the pipeline does:** `scripts/run_pipeline.py`
+1. uploads the step code;
+2. creates or updates the SageMaker pipeline (`src/pipeline/pipeline.py`);
+3. starts it with the current git commit as a parameter.
+
+`--dry-run` prints the definition without calling AWS.
+
+**What the outcome means:**
+- **Succeeded:** a new model version is waiting for approval.
+- **Failed at `QualityGateFailed`:** the model didn't beat the baseline by
+  `MinImprovement` (default 5%); the failure message shows both MAEs.
+
+Either way the run is recorded in MLflow.
+
+```bash
+# Registered versions
+aws sagemaker list-model-packages \
+  --model-package-group-name "$(terraform -chdir=terraform/environments/dev output -raw model_package_group_name)" \
+  --query 'ModelPackageSummaryList[].{version:ModelPackageVersion,status:ModelApprovalStatus,created:CreationTime}' \
+  --output table
+
+# The MLflow App and its UI
+aws sagemaker describe-mlflow-app \
+  --arn "$(terraform -chdir=terraform/environments/dev output -raw mlflow_app_arn)" \
+  --query '{name:Name,status:Status,mlflow:MlflowVersion}' --output table
+aws sagemaker create-presigned-mlflow-app-url \
+  --arn "$(terraform -chdir=terraform/environments/dev output -raw mlflow_app_arn)" \
+  --query AuthorizedUrl --output text
+```
+
+**Only the project's MLflow App is used.**
+- **Where it comes from:** `run_pipeline.py` reads it from
+  `terraform output mlflow_app_arn`.
+- **If it's missing or not ready:** the script stops before changing
+  anything. It never picks another app, because a recycled sandbox can contain
+  apps left by previous users.
+
+```bash
+terraform -chdir=terraform/environments/dev apply                         # create/fix it, then rerun
+python scripts/run_pipeline.py --wait --no-mlflow                         # or run without tracking
+terraform -chdir=terraform/environments/dev apply -var mlflow_fallback_app_arn=<ARN>
+python scripts/run_pipeline.py --wait --mlflow-arn <ARN>                  # or an app you choose explicitly
+```
+
+## Deployment
+
+- **Approval triggers deployment:** approving a version (`approve_model.py`)
+  is what deploys it. EventBridge invokes the Lambda
+  `<project>-dev-deploy-endpoint`, which:
+  1. re-reads the version;
+  2. creates the model and an endpoint config (ml.m5.large ×1, 100% data
+     capture to `s3://<artifacts>/datacapture/`);
+  3. creates or updates the endpoint `<project>-dev-zone-demand`.
+- **Logs:** each decision is a JSON log line in
+  `/aws/lambda/<project>-dev-deploy-endpoint`.
+- **Repeats are safe:** a repeated event for the deployed version does nothing.
+- **Failures alert:** a failed deployment is retried, and alarms by email via
+  the `<project>-dev-alerts` topic.
+- **Cleanup:** the endpoint, configs and models aren't Terraform's.
+  `delete_endpoint.py` removes them, matching only this project's names.
+
+## Drift demo
+
+Run this with the endpoint InService and the baseline built (step 13). It
+takes about 25 minutes:
+
+| Step | Command | Takes |
+|---|---|---|
+| 1. Normal traffic | `python scripts/send_traffic.py --month 2026-09 --rows 1000` | ~3.5 min at 5 req/s |
+| 2. Drift check: expect no drift | the `run_drift_check.py --start … --end …` command step 1 prints, after ~3 min | seconds |
+| 3. Drift traffic | `python scripts/send_traffic.py --month 2026-01 --rows 2000` | ~7 min |
+| 4. Drift check: expect drift on `rolling_mean_7d` | the command step 3 prints, after ~3 min | seconds |
+| 5. Alarm email | `<endpoint>-feature-drift` → alerts topic | within ~5–10 min of step 4 |
+
+- **Why wait ~3 minutes:** capture files land a few minutes after the
+  requests.
+- **Hourly checks:** the scheduled check runs at 5 past each hour on the
+  previous hour.
+- **Earlier reports:** `python scripts/run_drift_check.py --list 5` shows the
+  latest reports.
+
+## CI/CD setup
+
+One time, in GitHub:
+
+```bash
+gh secret set ALERT_EMAIL                  # alert_email for plan/apply (sensitive, not in plan output)
+./scripts/setup_github_environments.sh     # environments: main only; apply needs your approval
+```
+
+**Repo variables:** `AWS_ACCOUNT_ID`, `AWS_REGION` and `PROJECT_NAME`. Only
+`AWS_ACCOUNT_ID` changes per sandbox.
+
+**The first apply in each sandbox runs from the laptop,** because it creates
+the OIDC provider and the CI roles.
+
+**If a workflow fails at "Assume …":**
+- **Usual cause:** `AWS_ACCOUNT_ID` is from an expired sandbox. The job
+  summary says so and lists the fix.
+- **If the sandbox is current:** the summary gives the CloudTrail command
+  that shows the `sub` claim AWS received. Compare it with
+  `terraform -chdir=terraform/environments/dev output github_oidc_subjects`.
 
 ## SageMaker Studio (viewing only)
 
@@ -97,3 +295,12 @@ aws sagemaker delete-user-profile --domain-id "${DOMAIN_ID}" --user-profile-name
 # 4. the domain
 aws sagemaker delete-domain --domain-id "${DOMAIN_ID}" --retention-policy HomeEfsFileSystem=Delete
 ```
+
+## Known issues
+
+- Glue (EMRFS) writes a `processed_$folder$` marker object at the bucket root next to `processed/`; the Glue role allows Put/Delete on that exact key only.
+- On Windows, Python can pick up a different `terraform.exe` from `C:\Windows\System32` than your shell does; the scripts use the one on PATH, or set `TERRAFORM_BIN=/path/to/terraform` (or pass `--bucket`).
+- The pipeline's Register step always calls `CreateModelPackageGroup` (with tags) on the group Terraform already created; the SageMaker role allows Create/Describe/AddTags on that one group's ARN only.
+- GitHub OIDC subjects for this repository include the owner and repo IDs (`repo:kolade86@89594848/nyc-taxi-mlops-sagemaker@1475998300:…`); trust policies with the name-only form never match.
+- SageMaker Model Monitor is closed to new customers; drift monitoring is our own Lambda (see [monitoring.md](monitoring.md)).
+- Studio in the sandbox runs as the sandbox's own role: it can list the project buckets and describe pipelines and model packages, but can't read objects in the buckets.
