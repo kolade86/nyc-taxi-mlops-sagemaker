@@ -275,3 +275,21 @@ def test_run_drift_check_describes_reports(env, data):
 
     skipped = run(*setup(data, T.select_rows(data["sep"], 50, seed=13)))
     assert "SKIPPED: 50 rows in the window, fewer than 500" in "\n".join(R.describe(skipped))
+
+
+def test_metrics_are_stamped_with_the_check_time_not_the_window(env, data):
+    """An on-demand check of an earlier window must publish 'now', so the
+    5-minute alarm evaluates it straight away (a backdated point never would)."""
+    rows = T.select_rows(data["jan"], 1000, seed=14)
+    s3, sm, cw = setup(data, rows)  # traffic in the hour before END
+    checked = END + timedelta(minutes=8, seconds=26)  # the check runs later
+    report = L.handler({"start": "2026-11-29T17:00:00Z", "end": "2026-11-29T18:00:00Z"},
+                       s3=s3, sm=sm, cloudwatch=cw, now=checked)
+    _, metrics = cw.calls[-1]
+    assert {m["MetricName"] for m in metrics} == {"RowsAnalysed", "FeatureDrift", "MaxFeatureDrift"}
+    assert all(m["Timestamp"] == checked for m in metrics)
+    assert all(m["Timestamp"] != END for m in metrics)  # not the window end
+    # the analysed window stays in the report (and its key)
+    assert report["window"] == {"start": "2026-11-29T17:00:00+00:00", "end": "2026-11-29T18:00:00+00:00"}
+    assert report["checked_at"] == checked.isoformat()
+    assert report["report"].endswith("20261129T180000Z-drift.json")
