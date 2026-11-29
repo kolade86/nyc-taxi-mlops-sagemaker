@@ -222,6 +222,36 @@ About 25 minutes in total.
   `python scripts/invoke_endpoint.py --zone 161 --start "2026-09-15 07:00" --rows 6`
   (161 = Midtown Center).
 
+## SageMaker Studio (viewing only)
+
+Studio is a way to **look at** what the project created: pipeline executions,
+registered model versions and their metrics, MLflow runs, and the endpoint.
+Nothing in the workflow uses it:
+- approving stays `scripts/approve_model.py`;
+- infrastructure stays Terraform and pull requests.
+
+It isn't in Terraform. The sandbox creates its own Studio domain each session
+(`Test-SageMaker-Studio-Domain`, user profile `CloudUser`), and creating our
+own is denied (`sagemaker:CreateDomain` is blocked by a service control
+policy, and the account has no default VPC). Open the sandbox's domain:
+
+```bash
+DOMAIN_ID=$(aws sagemaker list-domains \
+  --query "Domains[?DomainName=='Test-SageMaker-Studio-Domain' && Status=='InService'].DomainId | [0]" --output text)
+aws sagemaker create-presigned-domain-url --domain-id "${DOMAIN_ID}" --user-profile-name CloudUser \
+  --expires-in-seconds 300 --session-expiration-duration-in-seconds 43200 --query AuthorizedUrl --output text
+```
+
+Open the URL within 5 minutes, and don't share it: it signs you in.
+- **Studio's role isn't ours:** it runs with the sandbox's execution role, so
+  keep it to viewing.
+- **Don't start apps:** notebook or JupyterLab apps cost money until stopped.
+- **Deleting a domain:** if you ever need to delete one elsewhere, its apps,
+  spaces and user profiles must be deleted first, in that order.
+
+Details, what to look at where, and the deletion commands are in
+[docs/runbook.md](docs/runbook.md).
+
 ## Sandbox constraints
 
 Everything runs in a throwaway Pluralsight AWS sandbox that lasts at most
@@ -256,7 +286,7 @@ scripts/                 ingest_data.py, check_processed.py, run_pipeline.py,
                          send_traffic.py, run_drift_check.py
 tests/                   pytest
 data/                    local data, never committed
-docs/                    design notes
+docs/                    monitoring.md (drift analysis), runbook.md (operations: Studio), results/
 .github/workflows/       CI
 ```
 
