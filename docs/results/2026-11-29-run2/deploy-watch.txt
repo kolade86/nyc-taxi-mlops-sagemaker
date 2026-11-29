@@ -1,0 +1,16 @@
+$ python scripts/approve_model.py
+Version 1 of nyc-taxi-mlops-dev-zone-demand: PendingManualApproval
+  ARN: arn:aws:sagemaker:us-east-1:533267117878:model-package/nyc-taxi-mlops-dev-zone-demand/1
+  git_sha: 472ac876a0ef24424d869d53cf813997e1fa6ae4
+  mlflow_run_id: 2dd89d8c425f4e32b7e2f8fba2c71788
+  model_mae: 4.6486
+  baseline_mae: 5.1365
+  improvement_mae: 9.5%
+Approve and deploy this version? [y/N] y
+Approved: arn:aws:sagemaker:us-east-1:533267117878:model-package/nyc-taxi-mlops-dev-zone-demand/1
+
+$ python scripts/watch_endpoint.py --version 1
+Watching nyc-taxi-mlops-dev-zone-demand for version 1
+  12:16:47  Creating   version 1  (nyc-taxi-mlops-dev-zone-demand-v1-20261129-171641)
+  12:20:19  InService  version 1  (nyc-taxi-mlops-dev-zone-demand-v1-20261129-171641)
+InService: nyc-taxi-mlops-dev-zone-demand serves version 1 (model nyc-taxi-mlops-dev-zone-demand-v1), data capture on

@@ -68,7 +68,7 @@ python scripts/run_pipeline.py --wait
 #     approval triggers deployment
 python scripts/approve_model.py
 
-# 11. Follow the deployment until the endpoint serves that version (about 4 min)
+# 11. Follow the deployment until the endpoint serves that version: about 4 min (measured: 3 min 32 s in run 2, from Creating to InService; see docs/results/2026-11-29-run2/deploy-watch.txt)
 python scripts/watch_endpoint.py --version <N printed by approve_model.py>
 
 # 12. Send September test rows and compare predictions with actual trips
@@ -93,7 +93,7 @@ Rough durations per step, from the sandbox runs:
 | 6. Ingest (download about 190 MB once, verify, upload) | a few minutes |
 | 7. Glue job | 2–3 min of run time (139 s measured), plus start-up |
 | 9. Pipeline | about 10 min (10 min 9 s and 10 min 21 s measured) |
-| 11. First deployment to InService | about 4 min (measured: 3 min 32 s in run 2, approval to InService) |
+| 11. First deployment to InService | about 4 min (measured: 3 min 32 s in run 2, from Creating to InService; see docs/results/2026-11-29-run2/deploy-watch.txt) |
 | 13. Drift baseline | under a minute |
 | Drift demo (below) | about 25 min |
 
