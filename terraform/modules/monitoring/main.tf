@@ -1,63 +1,120 @@
-# Alarm on Model Monitor's data-quality drift metrics.
+# Drift monitor: our replacement for SageMaker Model Monitor.
 #
-# The monitoring schedules themselves are NOT in Terraform: a schedule must
-# name an existing endpoint, and the endpoint is created by the deployment
-# Lambda when a version is approved (stage 5), so it doesn't exist at apply
-# time. scripts/setup_monitoring.py creates the baseline and schedules once
-# the endpoint is InService. This alarm only needs the endpoint and schedule
-# *names*, which are fixed, so it can live here and be ready in advance.
+# Model Monitor is closed to new customers; in the sandbox
+# CreateDataQualityJobDefinition fails with "This operation is in maintenance
+# mode and is not available to new customers." So, following AWS's suggested
+# replacement (managed services + your own drift logic):
 #
-# Why a CloudWatch alarm and not an EventBridge rule: data-quality runs with
-# CloudWatch metrics enabled publish feature_baseline_drift_<feature> for
-# every feature (documented: namespace /aws/sagemaker/Endpoints/data-metric,
-# dimensions EndpointName and ScheduleName). SageMaker documents no
-# EventBridge event for monitoring runs or "CompletedWithViolations"; the
-# processing-job state change event it does document doesn't include the
-# violation outcome. So the metric is the documented, reliable signal.
+#   EventBridge Scheduler (hourly) -> Lambda src/monitoring/drift_lambda.py
+#     reads the last hour of captured requests (s3://<artifacts>/datacapture/)
+#     compares each feature with the deployed version's baseline
+#       (s3://<artifacts>/monitoring/baseline/v<N>/, scripts/setup_drift_baseline.py)
+#     -> CloudWatch metrics (FeatureDrift, MaxFeatureDrift, RowsAnalysed)
+#     -> JSON report in s3://<artifacts>/monitoring/reports/
+#   CloudWatch alarm: MaxFeatureDrift >= 0.1 -> alerts topic (email)
 #
-# Captured requests have no header, so features are named _c0.._c6 in the
-# training feature order (src/pipeline/features.py FEATURES).
+# Everything here is Terraform-owned: unlike Model Monitor schedules, nothing
+# needs the endpoint to exist at apply time. The Lambda skips cleanly until
+# the endpoint and a baseline are there.
 
-locals {
-  metric_ids = { for i, column in var.feature_columns : "c${i}" => column }
+# ---- Lambda ---------------------------------------------------------------------
+
+# Pure Python (standard library + boto3 from the runtime): just the two files,
+# no layer. drift.py is shared with scripts/drift_analysis.py.
+data "archive_file" "drift" {
+  type        = "zip"
+  output_path = "${path.root}/.terraform/build/drift_lambda.zip"
+
+  source {
+    filename = "drift.py"
+    content  = file("${var.source_dir}/drift.py")
+  }
+  source {
+    filename = "drift_lambda.py"
+    content  = file("${var.source_dir}/drift_lambda.py")
+  }
 }
 
-resource "aws_cloudwatch_metric_alarm" "drift" {
-  for_each = var.schedule_names
+resource "aws_cloudwatch_log_group" "drift" {
+  name              = "/aws/lambda/${var.function_name}"
+  retention_in_days = 14
+}
 
-  alarm_name        = "${each.value}-drift"
-  alarm_description = "Model Monitor (${each.key} schedule ${each.value}) measured feature drift >= ${var.drift_threshold} on ${var.endpoint_name}: live requests no longer look like the training data. Details: python scripts/monitoring_report.py"
+resource "aws_lambda_function" "drift" {
+  function_name    = var.function_name
+  description      = "Hourly feature drift check on ${var.endpoint_name} captured requests"
+  role             = var.lambda_role_arn
+  runtime          = "python3.12"
+  handler          = "drift_lambda.handler"
+  filename         = data.archive_file.drift.output_path
+  source_code_hash = data.archive_file.drift.output_base64sha256
+  # A window of a few thousand requests and a 0.5 MB baseline: seconds of work
+  timeout     = 120
+  memory_size = 512
+
+  environment {
+    variables = {
+      ENDPOINT_NAME    = var.endpoint_name
+      ARTIFACTS_BUCKET = var.artifacts_bucket_name
+      CAPTURE_PREFIX   = "datacapture/"
+      BASELINE_PREFIX  = "monitoring/baseline/"
+      REPORTS_PREFIX   = "monitoring/reports/"
+      METRIC_NAMESPACE = var.metric_namespace
+      MIN_ROWS         = tostring(var.min_rows)
+      DRIFT_THRESHOLD  = tostring(var.drift_threshold)
+    }
+  }
+
+  depends_on = [aws_cloudwatch_log_group.drift]
+}
+
+# ---- Hourly schedule ---------------------------------------------------------------
+
+resource "aws_scheduler_schedule" "drift" {
+  name        = "${var.function_name}-hourly"
+  description = "Run the drift check on the previous hour of captured requests"
+
+  # 5 minutes past each hour: capture files land a few minutes after requests
+  schedule_expression          = var.schedule_expression
+  schedule_expression_timezone = "UTC"
+
+  flexible_time_window {
+    mode = "OFF"
+  }
+
+  target {
+    arn      = aws_lambda_function.drift.arn
+    role_arn = var.scheduler_role_arn
+    input    = jsonencode({}) # default window: the last hour
+
+    retry_policy {
+      maximum_retry_attempts       = 2
+      maximum_event_age_in_seconds = 1800
+    }
+  }
+}
+
+# ---- Alarm ---------------------------------------------------------------------------
+
+resource "aws_cloudwatch_metric_alarm" "drift" {
+  alarm_name        = "${var.endpoint_name}-feature-drift"
+  alarm_description = "Feature drift >= ${var.drift_threshold} on ${var.endpoint_name}: live requests no longer look like the training data. Details: python scripts/run_drift_check.py --list 1"
+
+  namespace   = var.metric_namespace
+  metric_name = "MaxFeatureDrift"
+  dimensions  = { EndpointName = var.endpoint_name }
+  statistic   = "Maximum"
+  # 5-minute periods: each check publishes one datapoint (stamped with the
+  # check time), which the alarm evaluates within minutes instead of waiting
+  # for an hour-long period to complete. Periods without a check are missing
+  # data, treated as not breaching.
+  period = 300
 
   comparison_operator = "GreaterThanOrEqualToThreshold"
   threshold           = var.drift_threshold
   evaluation_periods  = 1
   datapoints_to_alarm = 1
-  # No run in a period = no drift measured, not a problem
+  # Skipped checks (too few requests) publish no drift value: not a problem
   treat_missing_data = "notBreaching"
   alarm_actions      = [var.alerts_topic_arn]
-
-  # The largest drift distance across all features
-  metric_query {
-    id          = "drift"
-    expression  = "MAX([${join(", ", keys(local.metric_ids))}])"
-    label       = "Max feature drift distance"
-    return_data = true
-  }
-
-  dynamic "metric_query" {
-    for_each = local.metric_ids
-    content {
-      id = metric_query.key
-      metric {
-        namespace   = var.metric_namespace
-        metric_name = "feature_baseline_drift_${metric_query.value}"
-        period      = var.period_seconds
-        stat        = "Maximum"
-        dimensions = {
-          EndpointName = var.endpoint_name
-          ScheduleName = each.value
-        }
-      }
-    }
-  }
 }

@@ -8,13 +8,13 @@ Terraform for infrastructure and GitHub Actions for CI/CD.
 > **Work in progress.** In place: stage 1 (repository skeleton and Terraform
 > base), stage 2 (data ingestion and Glue ETL), stage 3 (SageMaker
 > Pipeline with a quality gate), stage 4 (MLflow tracking), stage 5
-> (approval-triggered deployment) and stage 6 (Model Monitor data-quality
-> monitoring with a drift demo).
+> (approval-triggered deployment) and stage 6 (drift monitoring with a
+> drift demo).
 
 ## Data
 
 One month trains the model, the next month tests it, and a month from a
-different season is held out for the Model Monitor drift demo. They are listed in
+different season is held out for the drift demo. They are listed in
 [config/data.yaml](config/data.yaml), and the SHA-256, size and row count of
 every file are pinned in [config/data-manifest.json](config/data-manifest.json),
 so each session ingests exactly the same bytes.
@@ -148,8 +148,8 @@ approve_model.py ──► Model Registry: version N -> Approved
   `/aws/lambda/<project>-dev-deploy-endpoint`.
 - **Retries and alerts:** if the Lambda fails (for example the endpoint is still updating
   from a previous approval), it's retried. A CloudWatch alarm on Lambda
-  errors emails the `<project>-dev-alerts` SNS topic, which stage 6 reuses
-  for Model Monitor.
+  errors emails the `<project>-dev-alerts` SNS topic, which the stage 6 drift
+  alarm reuses.
 - **Data capture** is on from the first deployment, so stage 6 has real traffic
   to compare against the training data.
 - **Updates:** an endpoint update switches traffic to the new version without downtime.
@@ -163,54 +163,61 @@ link AWS emails after the first apply.
 
 ## Monitoring
 
-**Model Monitor** checks every hour whether the requests reaching the endpoint
+Every hour a **drift check** asks whether the requests reaching the endpoint
 still look like the data the model was trained on. **Data drift** is when they
-stop doing so. The analysis behind the settings is in
-[docs/monitoring.md](docs/monitoring.md).
+stop doing so: same features, different distribution. The model may then get
+worse before anyone sees it in error numbers (true trip counts arrive later).
 
-- **Baseline:** statistics of the August training features (the model's
-  training + validation rows), computed by a Model Monitor baselining job.
-  Its **constraints** say what to check. The drift check compares each
-  feature's distribution in live traffic with the baseline's. The distance is
-  the largest gap between the two cumulative distributions (Kolmogorov–Smirnov),
-  minus a small-sample allowance; 0.1 or more is a violation.
-- **Schedule:** hourly, on the previous hour's captured requests, with
-  CloudWatch metrics on. A one-time run (`--run-now`) analyses the last hour
-  straight away.
-- **Alarm** (Terraform, [modules/monitoring](terraform/modules/monitoring/main.tf)):
-  if any feature's `feature_baseline_drift_*` metric reaches 0.1, CloudWatch
-  emails the `<project>-dev-alerts` topic.
-- **Not in Terraform:** the schedules, because the endpoint they monitor is
-  created by the deployment Lambda. `delete_endpoint.py` removes them first.
+**Built ourselves, not with Model Monitor.** SageMaker Model Monitor is closed
+to new customers. In the sandbox, `CreateDataQualityJobDefinition` fails with
+*"This operation is in maintenance mode and is not available to new
+customers."* So, as AWS recommends, we use managed services plus our own drift
+logic. The method is the one Model Monitor used. Details, numbers and design
+reasons are in [docs/monitoring.md](docs/monitoring.md).
 
-**Expected result:**
-- **September traffic:** no violations (largest distance 0.066).
-- **January traffic** (winter, held out): drifts on `rolling_mean_7d` (0.24),
-  `lag_24h` and `lag_168h` (0.13). Fewer zone-hours are empty in January, and
-  typical recent demand is about 2.5 times August's.
+| Piece | What it is |
+|---|---|
+| Baseline | `scripts/setup_drift_baseline.py`: per feature, the exact distribution (CDF) of the deployed version's training rows → `s3://<artifacts>/monitoring/baseline/v<N>/baseline.json` (0.5 MB) |
+| Drift check | Lambda `<project>-dev-drift-check` ([src/monitoring](src/monitoring/drift_lambda.py)): reads the last hour of captured requests, compares each feature with the baseline, publishes CloudWatch metrics (`<project>/drift`: `FeatureDrift`, `MaxFeatureDrift`, `RowsAnalysed`) and writes a JSON report to `monitoring/reports/` |
+| Schedule | EventBridge Scheduler, hourly at 5 past (capture files land a few minutes late) |
+| Alarm | `MaxFeatureDrift >= 0.1` → `<project>-dev-alerts` topic → email |
+| On demand | `scripts/run_drift_check.py` runs the same Lambda for any window and explains the report |
+
+**The distance.** For each feature, take the cumulative distribution in the
+captured requests and in the training data, and measure the largest gap
+between the two curves (Kolmogorov–Smirnov). Then subtract a small-sample
+allowance, 1.8·√((n+m)/(n·m)), so a few hundred noisy requests aren't mistaken
+for drift. 0.1 or more is drift. Windows with fewer than 500 rows are skipped.
+
+**Expected:**
+- **September traffic:** no drift (largest distance 0.046).
+- **January traffic** (winter, held out): drift on `rolling_mean_7d` (about
+  0.20 with 2,000 requests). The lag features move too (about 0.08), but stay
+  under 0.1 unless about 5,000 January requests land in one window.
 
 ### Drift demo
 
-Run these with the endpoint InService (README steps 12–13):
+Run these with the endpoint InService (README steps 12–13). Everything is
+already deployed by `terraform apply`.
 
 | Step | Command | Takes |
 |---|---|---|
-| 1. Baseline + hourly schedule | `python scripts/setup_monitoring.py` | 8–12 min (baselining job) |
+| 1. Baseline for the deployed version | `python scripts/setup_drift_baseline.py` | under a minute |
 | 2. Normal traffic | `python scripts/send_traffic.py --month 2026-09 --rows 1000` | ~3.5 min at 5 req/s |
-| 3. Monitoring run | `python scripts/setup_monitoring.py --run-now` | 15–20 min |
-| 4. Check: no violations | `python scripts/monitoring_report.py` | seconds |
-| 5. Drift traffic, ideally after the next full hour | `python scripts/send_traffic.py --month 2026-01 --rows 2000` | ~7 min |
-| 6. Monitoring run | `python scripts/setup_monitoring.py --run-now` | 15–20 min |
-| 7. Check: drift on `rolling_mean_7d` etc. | `python scripts/monitoring_report.py --metrics` | seconds |
-| 8. Alarm email | CloudWatch alarm `<endpoint>-data-quality-now-drift` → alerts topic | within ~1 h of step 6 |
+| 3. Drift check: no drift | the `run_drift_check.py --start … --end …` command step 2 prints, after ~3 min | seconds |
+| 4. Drift traffic | `python scripts/send_traffic.py --month 2026-01 --rows 2000` | ~7 min |
+| 5. Drift check: drift on `rolling_mean_7d` | the command step 4 prints, after ~3 min | seconds |
+| 6. Alarm email | `<endpoint>-feature-drift` → alerts topic | within ~5–10 min of step 5 |
 
-About 1–1.5 hours in total, or about 2.5 hours if drift traffic waits for the
-next clock hour.
-- **Why wait for the next hour:** capture files are bucketed by hour, so a run
-  can also include the normal traffic from step 2. 2,000 drift rows still flag
-  drift then (see docs).
-- **Hourly runs:** the hourly schedule also analyses each hour and can fire
-  the hourly alarm.
+About 25 minutes in total.
+- **Windows:** `send_traffic.py` prints the exact window of the requests it
+  sent, so each check covers its own batch and nothing else.
+- **Wait about 3 minutes** after the traffic finishes: the endpoint writes
+  capture files a few minutes after the requests.
+- **Hourly checks:** the scheduled check also runs at 5 past each hour, on the
+  previous hour (which may mix both batches; see docs).
+- **Earlier reports:** `python scripts/run_drift_check.py --list 5` shows the
+  latest reports, hourly and manual.
 - **Busy zone at rush hour:**
   `python scripts/invoke_endpoint.py --zone 161 --start "2026-09-15 07:00" --rows 6`
   (161 = Midtown Center).
@@ -237,15 +244,16 @@ terraform/
   modules/registry/      SageMaker model package group
   modules/mlflow/        SageMaker serverless MLflow App
   modules/deploy/        approval rule, deployment Lambda, alerts topic and alarm
-  modules/monitoring/    CloudWatch alarm on Model Monitor drift (+ terraform test)
+  modules/monitoring/    drift-check Lambda, hourly schedule, drift alarm (+ terraform test)
 config/                  data sources and their pinned manifest
 src/glue/                Glue ETL job (zone_hourly.py)
 src/pipeline/            SageMaker pipeline: pipeline.py, features.py, evaluate.py
 src/deploy/              deployment Lambda (deploy_endpoint.py)
+src/monitoring/          drift distance (drift.py) and drift-check Lambda (drift_lambda.py)
 scripts/                 ingest_data.py, check_processed.py, run_pipeline.py,
                          approve_model.py, watch_endpoint.py, invoke_endpoint.py,
-                         delete_endpoint.py, drift_analysis.py, setup_monitoring.py,
-                         send_traffic.py, monitoring_report.py
+                         delete_endpoint.py, drift_analysis.py, setup_drift_baseline.py,
+                         send_traffic.py, run_drift_check.py
 tests/                   pytest
 data/                    local data, never committed
 docs/                    design notes
@@ -332,11 +340,12 @@ python scripts/watch_endpoint.py --version <N printed by approve_model.py>
 #     (each call is captured under s3://<artifacts>/datacapture/)
 python scripts/invoke_endpoint.py --rows 10
 
-# 15. Monitoring: baseline + hourly schedule, then the drift demo (see Monitoring)
-python scripts/setup_monitoring.py
+# 15. Drift monitoring: baseline for the deployed version (the hourly check is
+#     already scheduled by Terraform), then the drift demo (see Monitoring)
+python scripts/setup_drift_baseline.py
 
 # Before the session ends (optional, the sandbox is wiped anyway): delete the
-# monitoring schedules, endpoint, configs and models (Terraform doesn't own them)
+# endpoint, its configs and models (Terraform doesn't own them)
 python scripts/delete_endpoint.py
 ```
 
@@ -362,8 +371,7 @@ pytest
 - Glue (EMRFS) writes a `processed_$folder$` marker object at the bucket root next to `processed/`; the Glue role allows Put/Delete on that exact key only.
 - On Windows, Python can pick up a different `terraform.exe` from `C:\Windows\System32` than your shell does; the scripts use the one on PATH, or set `TERRAFORM_BIN=/path/to/terraform` (or pass `--bucket`).
 - The pipeline's Register step always calls `CreateModelPackageGroup` (with tags) on the group Terraform already created; the SageMaker role allows Create/Describe/AddTags on that one group's ARN only.
-- AWS docs say Model Monitor is "no longer open to new customers" (existing customers unaffected); a fresh sandbox account may be refused when `setup_monitoring.py` creates the job definition or schedule. The baselining job is an ordinary processing job and should still run.
-- The drift alarm uses the documented namespace `/aws/sagemaker/Endpoints/data-metric`; after the first monitoring run, `python scripts/monitoring_report.py --metrics` shows the namespace and metric names actually published, to confirm the alarm watches the right ones.
+- SageMaker Model Monitor is closed to new customers (`CreateDataQualityJobDefinition`: "This operation is in maintenance mode and is not available to new customers."); drift monitoring is our own Lambda instead (see Monitoring).
 
 ## License
 

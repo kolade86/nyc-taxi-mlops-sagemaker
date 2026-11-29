@@ -1,7 +1,7 @@
 # Two buckets:
 #   data      - raw/ (NYC TLC trip files as downloaded) and processed/
 #               (Glue output: trips per pickup zone per hour)
-#   artifacts - models, pipeline outputs, Model Monitor data captures
+#   artifacts - models, pipeline outputs, data captures, drift reports
 #
 # S3 prefixes need no resources; the IAM module scopes access to them.
 

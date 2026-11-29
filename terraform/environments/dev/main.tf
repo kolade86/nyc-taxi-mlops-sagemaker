@@ -24,6 +24,10 @@ locals {
   # models and configs after it
   endpoint_name        = local.zone_demand_name
   deploy_function_name = "${var.project_name}-${local.environment}-deploy-endpoint"
+
+  # Drift monitor (replaces Model Monitor)
+  drift_function_name    = "${var.project_name}-${local.environment}-drift-check"
+  drift_metric_namespace = "${var.project_name}/drift"
 }
 
 data "aws_caller_identity" "current" {}
@@ -55,6 +59,9 @@ module "iam" {
 
   endpoint_name        = local.endpoint_name
   deploy_function_name = local.deploy_function_name
+
+  drift_function_name    = local.drift_function_name
+  drift_metric_namespace = local.drift_metric_namespace
 }
 
 module "glue" {
@@ -102,11 +109,12 @@ module "deploy" {
 module "monitoring" {
   source = "../../modules/monitoring"
 
-  endpoint_name = local.endpoint_name
-  # The names scripts/setup_monitoring.py gives the schedules
-  schedule_names = {
-    hourly   = "${local.endpoint_name}-data-quality"
-    one_time = "${local.endpoint_name}-data-quality-now"
-  }
-  alerts_topic_arn = module.deploy.alerts_topic_arn
+  function_name         = local.drift_function_name
+  lambda_role_arn       = module.iam.drift_lambda_role_arn
+  scheduler_role_arn    = module.iam.drift_scheduler_role_arn
+  source_dir            = "${path.root}/../../../src/monitoring"
+  endpoint_name         = local.endpoint_name
+  artifacts_bucket_name = module.storage.artifacts_bucket_name
+  metric_namespace      = local.drift_metric_namespace
+  alerts_topic_arn      = module.deploy.alerts_topic_arn
 }

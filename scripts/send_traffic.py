@@ -14,8 +14,8 @@ Rows are drawn at random across the month (seeded), not taken from the top:
 the file is ordered by zone and hour, so its first rows are all zone 1 at
 night, which would look like drift even for a normal month.
 
-One row per request: each request becomes one data capture record, which is
-the unit Model Monitor analyses. At the default 5 requests/second, 1,000 rows
+One row per request: each request becomes one data capture record (the drift
+check also handles multi-row requests, but one row each keeps it simple). At the default 5 requests/second, 1,000 rows
 take about 3.5 minutes.
 """
 
@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import sys
 import time
+from datetime import datetime, timedelta, timezone
 
 import boto3
 import pandas as pd
@@ -50,9 +51,8 @@ def payload_lines(rows: pd.DataFrame) -> list[str]:
     """One headerless CSV line per row: the 7 features in training order, no label.
 
     Written with the same to_csv call as the training files (features.py), so
-    values look identical (5.0, not 5). Model Monitor infers each column's
-    type from the text; a different format could show up as a data type
-    violation that has nothing to do with drift.
+    values look identical (5.0, not 5). Keeping the format identical means
+    the captures parse exactly like the training data the baseline came from.
     """
     return rows[F.FEATURES].to_csv(header=False, index=False, lineterminator="\n").splitlines()
 
@@ -91,6 +91,7 @@ def main(argv=None) -> int:
     interval = 1.0 / args.rate
     print(f"Sending to {endpoint} at {args.rate:g}/s (about {len(rows) / args.rate / 60:.1f} min)")
     errors, abs_err, started = 0, 0.0, time.time()
+    window_start = datetime.now(timezone.utc).replace(microsecond=0)
     for i, (line, actual) in enumerate(zip(lines, rows["trips"]), 1):
         t0 = time.time()
         try:
@@ -106,7 +107,10 @@ def main(argv=None) -> int:
     ok = len(rows) - errors
     print(f"Done in {(time.time() - started) / 60:.1f} min: {ok:,} ok, {errors} failed"
           + (f", MAE vs actual {abs_err / ok:.2f}" if ok else ""))
-    print("Captured under s3://<artifacts>/datacapture/ (appears within a few minutes).")
+    window_end = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(seconds=1)
+    print("Captured under s3://<artifacts>/datacapture/ (files appear a few minutes later).")
+    print("Drift check on exactly this traffic (wait ~3 minutes first):\n"
+          f"  python scripts/run_drift_check.py --start {window_start:%Y-%m-%dT%H:%M:%SZ} --end {window_end:%Y-%m-%dT%H:%M:%SZ}")
     return 0 if errors == 0 else 1
 
 

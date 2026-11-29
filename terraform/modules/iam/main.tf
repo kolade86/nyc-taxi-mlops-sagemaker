@@ -9,7 +9,7 @@ locals {
 # Deliberately no AmazonSageMakerFullAccess: that policy grants broad S3, ECR,
 # iam:PassRole and more across the whole account. This role gets only what a
 # processing, training or inference job needs today. Later stages (pipelines,
-# endpoints, Model Monitor) add statements here as they need them.
+# endpoints) add statements here as they need them.
 
 data "aws_iam_policy_document" "sagemaker_assume" {
   statement {
@@ -170,34 +170,21 @@ data "aws_iam_policy_document" "sagemaker_execution" {
     }
   }
 
-  # CloudWatch metrics from jobs running as this role:
-  # - training jobs (train/validation MAE per round), listed in the AWS
-  #   execution-role requirements for CreateTrainingJob;
-  # - Model Monitor data-quality runs (stage 6), which publish
-  #   feature_baseline_drift_* etc. to /aws/sagemaker/Endpoints/data-metric
-  #   (documented). Some AWS material spells it without the leading slash
-  #   (aws/sagemaker/Endpoints/data-metrics), so that form is allowed too.
-  # PutMetricData has no resource ARNs, so it is limited by namespace.
+  # Training jobs publish their metrics (train/validation MAE per round) to
+  # CloudWatch; listed in the AWS execution-role requirements for
+  # CreateTrainingJob. PutMetricData has no resource ARNs, so it is limited
+  # to SageMaker's namespaces instead.
   statement {
-    sid       = "SageMakerMetrics"
+    sid       = "TrainingMetrics"
     actions   = ["cloudwatch:PutMetricData"]
     resources = ["*"]
 
     condition {
       test     = "StringLike"
       variable = "cloudwatch:namespace"
-      values   = ["/aws/sagemaker/*", "aws/sagemaker/Endpoints/*"]
+      values   = ["/aws/sagemaker/*"]
     }
   }
-
-  # Model Monitor (stage 6) needs nothing else here. Its jobs read
-  # datacapture/ and the baseline and write monitoring/ in the artifacts
-  # bucket (ReadWriteProjectObjects), pull the Model Monitor image
-  # (PullBuiltInAlgorithmImages: AWS-owned account 156813124566 in
-  # us-east-1) and log to /aws/sagemaker/ProcessingJobs (SageMakerLogs). No
-  # extra job-name prefixes: the baselining job is started by
-  # setup_monitoring.py with your credentials, and scheduled runs are started
-  # by the SageMaker service; this role only runs them.
 }
 
 resource "aws_iam_role_policy" "sagemaker_execution" {
@@ -408,6 +395,149 @@ resource "aws_iam_role_policy" "deploy_lambda" {
   name   = "deploy-approved-models"
   role   = aws_iam_role.deploy_lambda.id
   policy = data.aws_iam_policy_document.deploy_lambda.json
+}
+
+# =============================================================================
+# Drift monitor (stage 6b): Lambda role and Scheduler role
+# =============================================================================
+# Replaces SageMaker Model Monitor (closed to new customers). The Lambda reads
+# captured requests and the baseline, writes a report and publishes metrics;
+# EventBridge Scheduler invokes it hourly.
+
+locals {
+  drift_function_arn = "arn:aws:lambda:${var.aws_region}:${var.account_id}:function:${var.drift_function_name}"
+}
+
+data "aws_iam_policy_document" "drift_lambda_assume" {
+  statement {
+    actions = ["sts:AssumeRole"]
+
+    principals {
+      type        = "Service"
+      identifiers = ["lambda.amazonaws.com"]
+    }
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:SourceAccount"
+      values   = [var.account_id]
+    }
+  }
+}
+
+resource "aws_iam_role" "drift_lambda" {
+  name               = "${local.name_prefix}-drift-lambda"
+  description        = "Hourly drift check on ${var.endpoint_name} captured requests"
+  assume_role_policy = data.aws_iam_policy_document.drift_lambda_assume.json
+}
+
+data "aws_iam_policy_document" "drift_lambda" {
+  # List the capture files of the window's hours and the baseline folder
+  statement {
+    sid       = "ListCapturesAndBaseline"
+    actions   = ["s3:ListBucket"]
+    resources = [var.artifacts_bucket_arn]
+
+    condition {
+      test     = "StringLike"
+      variable = "s3:prefix"
+      values   = ["datacapture/${var.endpoint_name}/*", "monitoring/baseline/*"]
+    }
+  }
+
+  # Read the captured requests (this endpoint's only) and the baselines
+  statement {
+    sid     = "ReadCapturesAndBaseline"
+    actions = ["s3:GetObject"]
+    resources = [
+      "${var.artifacts_bucket_arn}/datacapture/${var.endpoint_name}/*",
+      "${var.artifacts_bucket_arn}/monitoring/baseline/*",
+    ]
+  }
+
+  # Write the JSON drift reports; nothing else is writable
+  statement {
+    sid       = "WriteReports"
+    actions   = ["s3:PutObject"]
+    resources = ["${var.artifacts_bucket_arn}/monitoring/reports/*"]
+  }
+
+  # Which version is deployed (to pick its baseline): the endpoint and its
+  # configs, read-only. The model name in the config carries the version.
+  statement {
+    sid     = "ReadDeployedVersion"
+    actions = ["sagemaker:DescribeEndpoint", "sagemaker:DescribeEndpointConfig"]
+    resources = [
+      "${local.sagemaker_arn_prefix}:endpoint/${var.endpoint_name}",
+      "${local.sagemaker_arn_prefix}:endpoint-config/${var.endpoint_name}-*",
+    ]
+  }
+
+  # Drift metrics, in our own namespace only (PutMetricData has no resource
+  # ARNs; the namespace condition is how it is scoped)
+  statement {
+    sid       = "PublishDriftMetrics"
+    actions   = ["cloudwatch:PutMetricData"]
+    resources = ["*"]
+
+    condition {
+      test     = "StringEquals"
+      variable = "cloudwatch:namespace"
+      values   = [var.drift_metric_namespace]
+    }
+  }
+
+  # Its own logs (group created by Terraform)
+  statement {
+    sid       = "OwnLogs"
+    actions   = ["logs:CreateLogStream", "logs:PutLogEvents"]
+    resources = ["arn:aws:logs:${var.aws_region}:${var.account_id}:log-group:/aws/lambda/${var.drift_function_name}:*"]
+  }
+}
+
+resource "aws_iam_role_policy" "drift_lambda" {
+  name   = "drift-check"
+  role   = aws_iam_role.drift_lambda.id
+  policy = data.aws_iam_policy_document.drift_lambda.json
+}
+
+# EventBridge Scheduler assumes this role to invoke the drift Lambda, and
+# can do nothing else
+data "aws_iam_policy_document" "drift_scheduler_assume" {
+  statement {
+    actions = ["sts:AssumeRole"]
+
+    principals {
+      type        = "Service"
+      identifiers = ["scheduler.amazonaws.com"]
+    }
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:SourceAccount"
+      values   = [var.account_id]
+    }
+  }
+}
+
+resource "aws_iam_role" "drift_scheduler" {
+  name               = "${local.name_prefix}-drift-scheduler"
+  description        = "EventBridge Scheduler: invoke the drift Lambda hourly"
+  assume_role_policy = data.aws_iam_policy_document.drift_scheduler_assume.json
+}
+
+data "aws_iam_policy_document" "drift_scheduler" {
+  statement {
+    sid       = "InvokeDriftLambda"
+    actions   = ["lambda:InvokeFunction"]
+    resources = [local.drift_function_arn, "${local.drift_function_arn}:*"]
+  }
+}
+
+resource "aws_iam_role_policy" "drift_scheduler" {
+  name   = "invoke-drift-lambda"
+  role   = aws_iam_role.drift_scheduler.id
+  policy = data.aws_iam_policy_document.drift_scheduler.json
 }
 
 # =============================================================================
@@ -675,6 +805,14 @@ data "aws_iam_policy_document" "github_actions" {
     sid       = "DescribeLambdaLogGroups"
     actions   = ["logs:DescribeLogGroups", "logs:ListTagsForResource"]
     resources = ["arn:aws:logs:${var.aws_region}:${var.account_id}:log-group:*"]
+  }
+
+  # ---- stage 6b: drift monitor schedule (the Lambda, roles, log group and
+  # alarm are covered by the statements above) ----------------------------
+  statement {
+    sid       = "DescribeDriftSchedule"
+    actions   = ["scheduler:GetSchedule", "scheduler:ListTagsForResource"]
+    resources = ["arn:aws:scheduler:${var.aws_region}:${var.account_id}:schedule/default/${var.project_name}-*"]
   }
 
   statement {

@@ -39,7 +39,7 @@ variable "mlflow_fallback_app_arn" {
 }
 
 variable "alert_email" {
-  description = "Email address for alerts (deployment failures now, Model Monitor in stage 6). No default: set it in terraform.tfvars (Git-ignored). AWS emails a confirmation link first."
+  description = "Email address for alerts (deployment failures, feature drift). No default: set it in terraform.tfvars (Git-ignored). AWS emails a confirmation link first."
   type        = string
 
   validation {

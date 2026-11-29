@@ -1,5 +1,5 @@
-"""Stage 6 helpers: traffic selection and payloads, month features, the
-violations report, baseline settings, cleanup names, drift distance. No AWS."""
+"""Stage 6 helpers: traffic selection and payloads, month features, the shared
+drift distance (src/monitoring/drift.py). No AWS."""
 
 import json
 
@@ -7,12 +7,9 @@ import numpy as np
 import pandas as pd
 import pytest
 
-import delete_endpoint as D
-import drift_analysis as DA
+import drift
 import invoke_endpoint as V
-import monitoring_report as R
 import send_traffic as T
-import setup_monitoring as S
 from month_features import F, ProcessedData, month_features
 
 EP = "nyc-taxi-mlops-dev-zone-demand"
@@ -97,87 +94,38 @@ def test_invoke_endpoint_zone_and_start(rows):
     assert list(picked["pickup_hour"]) == ["2026-09-15 07:00:00", "2026-09-15 08:00:00", "2026-09-15 09:00:00"]
 
 
-# ---- monitoring_report: violations in plain language ------------------------------------
-
-VIOLATIONS = {
-    "violations": [
-        {"feature_name": "_c6", "constraint_check_type": "baseline_drift_check",
-         "description": "Baseline drift distance: 0.2197 exceeds threshold: 0.1"},
-        {"feature_name": "_c4", "constraint_check_type": "baseline_drift_check",
-         "description": "Baseline drift distance: 0.1023 exceeds threshold: 0.1"},
-        {"feature_name": "_c3", "constraint_check_type": "data_type_check",
-         "description": "Data type match requirement is not met. Expected data type: Integral, Expected match: 100.0%. Observed: Only 98.5% of data is Integral."},
-    ]
-}
-CURRENT = {"features": [{"name": "_c6", "numerical_statistics": {"mean": 23.4}},
-                        {"name": "_c4", "numerical_statistics": {"mean": 22.9}}]}
-BASELINE = {"features": [{"name": "_c6", "numerical_statistics": {"mean": 18.1}},
-                         {"name": "_c4", "numerical_statistics": {"mean": 17.6}}]}
+# ---- drift distance (src/monitoring/drift.py) ------------------------------------------
 
 
-def test_report_explains_violations():
-    lines = R.explain_all(VIOLATIONS, CURRENT, BASELINE)
-    assert lines[0] == ("rolling_mean_7d (_c6): distribution drifted from the training data "
-                        "(distance 0.220, threshold 0.1); mean 23.40 now vs 18.10 in training")
-    assert lines[1].startswith("lag_24h (_c4): distribution drifted")
-    assert lines[2].startswith("PULocationID (_c3): values of an unexpected type")
-    assert "Only 98.5% of data is Integral" in lines[2]
+def reference_linf(a, b) -> float:
+    """Independent numpy implementation (the original drift_analysis.py version)."""
+    a, b = np.sort(np.asarray(a, float)), np.sort(np.asarray(b, float))
+    grid = np.union1d(a, b)
+    return float(np.max(np.abs(np.searchsorted(a, grid, "right") / len(a) - np.searchsorted(b, grid, "right") / len(b))))
 
 
-def test_report_without_statistics_or_violations():
-    assert R.explain_all({}) == []
-    assert R.explain(VIOLATIONS["violations"][0]) == (
-        "rolling_mean_7d (_c6): distribution drifted from the training data (distance 0.220, threshold 0.1)")
-    assert R.feature_name("_c9") == "_c9" and R.feature_name("other") == "other"
+def test_linf_simple_cases():
+    assert drift.linf(drift.Cdf.of([1, 2, 3]), drift.Cdf.of([1, 2, 3])) == 0.0
+    assert drift.linf(drift.Cdf.of([0, 0, 0]), drift.Cdf.of([5, 5, 5])) == 1.0
+    assert drift.linf(drift.Cdf.of([0, 0, 1, 1]), drift.Cdf.of([0, 1, 1, 1])) == pytest.approx(0.25)
 
 
-# ---- setup_monitoring: baseline input and drift settings ---------------------------------
+@pytest.mark.parametrize("seed", range(5))
+def test_linf_matches_an_independent_implementation(seed):
+    rng = np.random.default_rng(seed)
+    a = np.round(rng.gamma(1.5, 4, 3000), 1)     # ties, like trip counts and 1/168 means
+    b = np.round(rng.gamma(2.0, 4, 700), 1)
+    assert drift.linf(drift.Cdf.of(a), drift.Cdf.of(b)) == pytest.approx(reference_linf(a, b), abs=1e-12)
 
 
-def test_baseline_input_drops_the_label_and_keeps_the_format():
-    train = b"7,8,1,0,161,5.0,6.0,5.5\n0,9,1,0,1,0.0,0.0,0.1\n"
-    validation = b"3,10,1,0,161,4.0,2.0,5.2\n"
-    assert S.baseline_input_csv(train, validation) == (
-        "8,1,0,161,5.0,6.0,5.5\n9,1,0,1,0.0,0.0,0.1\n10,1,0,161,4.0,2.0,5.2\n")
-
-
-def test_pin_drift_check_sets_defaults_explicitly_and_is_idempotent():
-    generated = {"monitoring_config": {"emit_metrics": "Enabled",
-                                       "distribution_constraints": {"perform_comparison": "Enabled", "comparison_threshold": 0.1}}}
-    pinned, changes = S.pin_drift_check(json.loads(json.dumps(generated)))
-    assert pinned["monitoring_config"]["distribution_constraints"] == {
-        "perform_comparison": "Enabled", "comparison_threshold": 0.1, "comparison_method": "Robust"}
-    assert changes == ["comparison_method: None -> 'Robust'"]
-    assert S.pin_drift_check(pinned)[1] == []
-
-
-def test_schedule_names_match_terraform_alarm():
-    n = S.names(EP)
-    assert n["hourly_schedule"] == f"{EP}-data-quality"   # terraform: modules/monitoring schedule_names
-    assert n["now_schedule"] == f"{EP}-data-quality-now"
-
-
-# ---- delete_endpoint: only this project's monitoring resources ----------------------------
-
-
-def test_cleanup_matches_only_our_monitoring_names():
-    schedules, job_defs = D.monitoring_names(EP)
-    assert schedules.match(f"{EP}-data-quality") and schedules.match(f"{EP}-data-quality-now")
-    assert job_defs.match(f"{EP}-dq") and job_defs.match(f"{EP}-dq-now-20261129-120000")
-    for other in (f"{EP}-data-quality-x", "someone-data-quality", f"{EP}-dq-other", f"x{EP}-dq"):
-        assert not schedules.match(other) and not job_defs.match(other), other
-
-
-# ---- drift distance ------------------------------------------------------------------------
-
-
-def test_linf_distance():
-    assert DA.linf([1, 2, 3], [1, 2, 3]) == 0.0
-    assert DA.linf([0, 0, 0], [5, 5, 5]) == 1.0
-    assert DA.linf([0, 0, 1, 1], [0, 1, 1, 1]) == pytest.approx(0.25)
+def test_cdf_round_trip_and_mean():
+    cdf = drift.Cdf.of([3, 1, 1, 2.5])
+    assert cdf.values == (1.0, 2.5, 3.0) and cdf.cumulative == (2, 3, 4) and cdf.n == 4
+    assert drift.Cdf.from_json(json.loads(json.dumps(cdf.to_json()))) == cdf
+    assert cdf.mean() == pytest.approx(7.5 / 4)
 
 
 def test_robust_distance_subtracts_the_sampling_allowance():
     # 1.8 * sqrt((n + m) / (n m)) with n = 100_000, m = 1_000 is about 0.0573
-    assert DA.robust(0.2, 100_000, 1_000) == pytest.approx(0.2 - 1.8 * np.sqrt(101_000 / 1e8))
-    assert DA.robust(0.03, 100_000, 1_000) == 0.0
+    assert drift.robust(0.2, 100_000, 1_000) == pytest.approx(0.2 - 1.8 * np.sqrt(101_000 / 1e8))
+    assert drift.robust(0.03, 100_000, 1_000) == 0.0

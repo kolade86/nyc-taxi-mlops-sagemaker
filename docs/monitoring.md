@@ -1,17 +1,66 @@
-# Data drift: analysis behind the monitoring setup
+# Data drift monitoring
 
-Reproduce with `python scripts/drift_analysis.py` (reads `processed/zone_hourly/`
-from S3) or `--processed-dir <local copy>`. Numbers below are from
-2026-11-29, on the processed data in S3. A local copy of the Glue output gives
-identical numbers.
+## Why we built our own instead of using Model Monitor
 
-## Method: the same distance Model Monitor uses
+Stage 6 first set up SageMaker Model Monitor. In the sandbox the baselining job
+ran (143,780 rows), but creating the monitoring job definition failed:
+
+```
+CreateDataQualityJobDefinition: This operation is in maintenance mode and is
+not available to new customers.
+```
+
+AWS closed Model Monitor to new customers on 30 July 2026, and every fresh
+sandbox account counts as a new customer. So we followed AWS's recommended
+replacement, managed services plus our own drift logic:
+
+```
+EventBridge Scheduler (hourly, 5 min past)
+  -> Lambda src/monitoring/drift_lambda.py
+       which version is deployed?        endpoint -> config -> model <endpoint>-vN
+       its baseline                      s3://<artifacts>/monitoring/baseline/vN/baseline.json
+       the last hour of captured requests s3://<artifacts>/datacapture/<endpoint>/AllTraffic/YYYY/MM/DD/HH/
+       per feature: drift distance       src/monitoring/drift.py (same code as drift_analysis.py)
+  -> CloudWatch metrics  <project>/drift: FeatureDrift (per feature), MaxFeatureDrift, RowsAnalysed
+  -> JSON report         s3://<artifacts>/monitoring/reports/YYYY/MM/DD/<time>-<ok|drift|skipped>.json
+CloudWatch alarm: MaxFeatureDrift >= 0.1 -> <project>-dev-alerts (email)
+```
+
+The check keeps Model Monitor's method (below), so the analysis in this
+document applies unchanged.
+- **Baseline:** `scripts/setup_drift_baseline.py` builds it from the deployed
+  version's own training rows.
+- **On demand:** `scripts/run_drift_check.py` runs the check for any window.
+
+**Why pure Python and no numpy layer:** the distance only needs sorting and
+one pass over two sorted lists. Each baseline feature is stored as its exact
+CDF (distinct values and cumulative counts: about 18,600 points, 0.5 MB for
+all 7 features), and checking a window takes well under a second. The
+AWS-managed "AWS SDK for pandas" layer would also work, but it adds about 45 MB
+and its own numpy/pandas versions for no gain. Pure Python keeps the Lambda two
+small files, and lets the same `drift.py` run unchanged in the Lambda, in
+`drift_analysis.py` and in the tests.
+
+**Minimum rows (500):** a window with fewer captured rows is skipped. Only
+`RowsAnalysed` is published, so the alarm stays quiet.
+- Below about 325 rows, the sampling allowance (1.8·√(1/m)) alone exceeds the
+  0.1 threshold, so nothing could be flagged anyway.
+- At 500 rows, January-level drift was flagged in 100% of simulated runs and
+  September in none (table below).
+
+Reproduce the analysis with `python scripts/drift_analysis.py` (reads
+`processed/zone_hourly/` from S3) or `--processed-dir <local copy>`. Numbers
+below are from 2026-11-29, on the processed data in S3. A local copy of the Glue
+output gives identical numbers.
+
+## Method: the same distance Model Monitor used
 
 Model Monitor's data-quality analyzer (built on Deequ) checks each numerical
 feature for **baseline drift**. It compares the cumulative distribution of the
 feature in the current traffic with the one in the baseline and takes the
 largest gap between the two curves. That's the L∞ distance, also known as the
-two-sample Kolmogorov–Smirnov statistic.
+two-sample Kolmogorov–Smirnov statistic. `src/monitoring/drift.py` implements
+exactly this.
 
 - **linf_simple** = max over x of |CDF_baseline(x) − CDF_current(x)|
 - **linf_robust** = max(0, linf_simple − 1.8·√((n + m)/(n·m))), where n is the
@@ -21,9 +70,8 @@ two-sample Kolmogorov–Smirnov statistic.
 - A violation is raised when the distance reaches **0.1** (default
   `comparison_threshold`).
 
-`setup_monitoring.py` writes these settings (robust, 0.1) explicitly into the
-baseline's `constraints.json`. Model Monitor builds the distributions from
-KLL sketches, so its distances can differ slightly from the exact ones below.
+Our check computes the distances exactly. Model Monitor approximated the
+distributions with KLL sketches, so its numbers could differ slightly.
 
 All 7 features are numeric. Baseline: the pipeline's August **training +
 validation** rows, 143,780 rows. No data was altered.
@@ -64,9 +112,9 @@ is about 2.5 times August's. Demand reaches more of the city in winter. The
 busiest zones look similar (90th percentile), but the quiet half of the
 distribution has shifted, and that's exactly where a CDF distance looks.
 
-## What a monitoring run will see
+## What a drift check will see
 
-A monitoring run compares the **captured requests in its window** with the
+A drift check compares the **captured requests in its window** with the
 baseline, so m is the number of requests, not the month. With the robust
 allowance, small samples need a larger shift to count. This was simulated by
 drawing random rows (30 draws each):
@@ -80,14 +128,36 @@ drawing random rows (30 draws each):
 The lag features alone would need about 5,000+ January requests in one window
 to cross 0.1.
 
-**Mixed windows.** Capture files are bucketed by hour, and a one-time run
-analyses the last hour(s). If normal and drift traffic land in the same window,
-the drift run sees a mixture:
+**Mixed windows.** The check analyses a time window, by default the last hour.
+If normal and drift traffic land in the same window, the check sees a mixture.
+`run_drift_check.py --start/--end` can pick exact windows to avoid it.
 
 | Same window | `rolling_mean_7d` robust distance | Runs flagged |
 |---|---|---|
 | 1,000 Sep + 1,000 Jan | 0.096–0.130 | 95% |
 | 1,000 Sep + 2,000 Jan | 0.128–0.157 | 100% |
 
-Hence the demo defaults: 1,000 normal requests, 2,000 drift requests, and drift
-traffic preferably in a later clock hour.
+Hence the demo defaults: 1,000 normal requests, 2,000 drift requests, and a
+drift check over each batch's own window.
+
+## The drift Lambda on real data
+
+The actual Lambda handler (`drift_lambda.handler`), run locally against fake S3
+holding the real August baseline (0.48 MB) and capture files built from real
+rows: 1,000 September requests in one hour, then 2,000 January requests in the
+next. Each check took under 0.1 s.
+
+| Feature | September hour | January hour |
+|---|---|---|
+| hour_of_day, PULocationID | 0.000 | 0.000 |
+| day_of_week, is_weekend | ≤ 0.005 | ≤ 0.001 |
+| lag_24h | 0.000 | 0.081 |
+| lag_168h | 0.003 | 0.086 |
+| rolling_mean_7d | 0.046 | **0.201 DRIFT** |
+| Result | ok | drift → alarm |
+
+The means tell a different, misleading story. September's lag means are
+further from August's (21 vs 16) than January's are (19 vs 16), yet September
+doesn't drift and January does. The check compares the *shape* of each
+distribution, mainly how many zone-hours are quiet or empty, which is what
+changes in winter.

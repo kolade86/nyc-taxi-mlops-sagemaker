@@ -156,7 +156,7 @@ def ensure_model(sm, name: str, package_arn: str, role_arn: str, version: int) -
 
 
 def data_capture_config(destination: str) -> dict:
-    """Capture every request and response (stage 6 Model Monitor reads them)."""
+    """Capture every request and response (the stage 6 drift check reads them)."""
     return {
         "EnableCapture": True,
         "InitialSamplingPercentage": 100,

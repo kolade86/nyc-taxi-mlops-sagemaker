@@ -9,7 +9,7 @@ output "event_rule_name" {
 }
 
 output "alerts_topic_arn" {
-  description = "SNS topic for alerts (deployment failures; Model Monitor in stage 6)"
+  description = "SNS topic for alerts (deployment failures, feature drift)"
   value       = aws_sns_topic.alerts.arn
 }
 
