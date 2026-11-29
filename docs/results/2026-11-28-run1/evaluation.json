@@ -1,0 +1,30 @@
+{
+  "regression_metrics": {
+    "mae": {
+      "value": 4.648640050711767
+    },
+    "rmse": {
+      "value": 15.070506836815715
+    },
+    "wape": {
+      "value": 0.23440244811505553
+    }
+  },
+  "baseline_metrics": {
+    "mae": {
+      "value": 5.136517094017094
+    },
+    "rmse": {
+      "value": 16.41489382592039
+    },
+    "wape": {
+      "value": 0.25900309950607764
+    }
+  },
+  "baseline": "same hour last week (lag_168h)",
+  "improvement": {
+    "mae_vs_baseline": 0.09498207333400999,
+    "wape_vs_baseline": 0.09498207333400976
+  },
+  "rows": 187200
+}
