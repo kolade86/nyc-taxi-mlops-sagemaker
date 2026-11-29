@@ -9,7 +9,7 @@ output "glue_job_role_arn" {
 }
 
 output "github_actions_role_arn" {
-  description = "ARN of the role GitHub Actions assumes via OIDC"
+  description = "Role terraform-plan.yml assumes via OIDC (GitHub environment terraform-plan)"
   value       = aws_iam_role.github_actions.arn
 }
 
@@ -36,4 +36,14 @@ output "drift_lambda_role_arn" {
 output "drift_scheduler_role_arn" {
   description = "ARN of the role EventBridge Scheduler uses to invoke the drift Lambda"
   value       = aws_iam_role.drift_scheduler.arn
+}
+
+output "github_pipeline_role_arn" {
+  description = "Role run-pipeline.yml assumes (GitHub environment pipeline)"
+  value       = aws_iam_role.github_pipeline.arn
+}
+
+output "github_apply_role_arn" {
+  description = "Role terraform-apply.yml assumes (GitHub environment terraform-apply)"
+  value       = aws_iam_role.github_apply.arn
 }

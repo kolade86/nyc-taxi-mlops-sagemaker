@@ -666,7 +666,34 @@ resource "aws_iam_openid_connect_provider" "github" {
   # trusted root CAs, and the AWS provider treats the list as optional.
 }
 
+# Three roles, one per workflow, each trusted by exactly one GitHub
+# environment of this repository:
+#
+#   role                        GitHub environment   workflow
+#   <project>-github-actions    terraform-plan       terraform-plan.yml (read-only plan)
+#   <project>-github-pipeline   pipeline             run-pipeline.yml   (upsert + start the pipeline)
+#   <project>-github-apply      terraform-apply      terraform-apply.yml (apply)
+#
+# Why environments and not "pull_request" / "ref:refs/heads/main" subjects:
+# the plan runs via workflow_run (after Terraform Checks), and a workflow_run
+# job runs in the default branch's context, so its OIDC subject is
+# repo:<repo>:ref:refs/heads/main, never :pull_request. A job that declares
+# `environment: X` instead gets the subject repo:<repo>:environment:X, so each
+# role can be tied to one workflow job. Restrict each environment to the main
+# branch in GitHub (Settings > Environments > Deployment branches; see
+# README): that is enforced by GitHub, so a workflow added on another branch
+# can't use the environment, and with it the role.
+locals {
+  github_environments = {
+    plan     = "terraform-plan"
+    pipeline = "pipeline"
+    apply    = "terraform-apply"
+  }
+}
+
 data "aws_iam_policy_document" "github_assume" {
+  for_each = local.github_environments
+
   statement {
     actions = ["sts:AssumeRoleWithWebIdentity"]
 
@@ -681,29 +708,27 @@ data "aws_iam_policy_document" "github_assume" {
       values   = ["sts.amazonaws.com"]
     }
 
-    # Only pull requests and the main branch of this one repository: no other
-    # branches, tags or environments.
+    # This repository, this one environment; nothing else
     condition {
       test     = "StringEquals"
       variable = "token.actions.githubusercontent.com:sub"
-      values = [
-        "repo:${var.github_repo}:pull_request",
-        "repo:${var.github_repo}:ref:refs/heads/main",
-      ]
+      values   = ["repo:${var.github_repo}:environment:${each.value}"]
     }
   }
 }
 
-# Name has no environment suffix, so workflows can build the ARN from the
+# Names have no environment suffix, so workflows can build the ARNs from the
 # AWS_ACCOUNT_ID and PROJECT_NAME repo variables alone.
 resource "aws_iam_role" "github_actions" {
   name               = "${var.project_name}-github-actions"
-  description        = "Assumed by GitHub Actions in ${var.github_repo} via OIDC"
-  assume_role_policy = data.aws_iam_policy_document.github_assume.json
+  description        = "terraform plan from GitHub Actions (${var.github_repo}, environment terraform-plan)"
+  assume_role_policy = data.aws_iam_policy_document.github_assume["plan"].json
 }
 
-# For now only what terraform plan needs: read state, take the lock, and
-# refresh (describe) the resources this configuration manages.
+# What terraform plan needs: read state, take the lock, and refresh every
+# resource this configuration manages. The read calls listed here are the
+# ones Terraform actually made (CloudTrail, laptop plan/apply runs,
+# 2026-11-29), each checked with the IAM policy simulator.
 data "aws_iam_policy_document" "github_actions" {
   statement {
     sid       = "StateBucketList"
@@ -733,6 +758,8 @@ data "aws_iam_policy_document" "github_actions" {
       "s3:GetEncryptionConfiguration",
       "s3:GetLifecycleConfiguration",
       "s3:GetReplicationConfiguration",
+      # AWS provider 6.x reads bucket tags with the newer S3 ListTagsForResource
+      "s3:ListTagsForResource",
     ]
     resources = local.bucket_arns
   }
@@ -787,11 +814,18 @@ data "aws_iam_policy_document" "github_actions" {
     resources = ["arn:aws:events:${var.aws_region}:${var.account_id}:rule/${var.project_name}-*"]
   }
 
-  # Topic and its subscriptions (subscription ARNs are <topic ARN>:<id>)
   statement {
     sid       = "DescribeAlertsTopic"
-    actions   = ["sns:GetTopicAttributes", "sns:GetSubscriptionAttributes", "sns:ListTagsForResource"]
+    actions   = ["sns:GetTopicAttributes", "sns:ListTagsForResource"]
     resources = ["arn:aws:sns:${var.aws_region}:${var.account_id}:${var.project_name}-*"]
+  }
+
+  # GetSubscriptionAttributes has no resource-level permissions (the
+  # simulator denies it on the subscription ARN), so it needs "*". Read-only.
+  statement {
+    sid       = "DescribeSubscriptions"
+    actions   = ["sns:GetSubscriptionAttributes"]
+    resources = ["*"]
   }
 
   statement {
@@ -800,11 +834,18 @@ data "aws_iam_policy_document" "github_actions" {
     resources = ["arn:aws:cloudwatch:${var.aws_region}:${var.account_id}:alarm:${var.project_name}-*"]
   }
 
-  # DescribeLogGroups is a list call; it cannot be narrowed below log-group:*
   statement {
     sid       = "DescribeLambdaLogGroups"
-    actions   = ["logs:DescribeLogGroups", "logs:ListTagsForResource"]
-    resources = ["arn:aws:logs:${var.aws_region}:${var.account_id}:log-group:*"]
+    actions   = ["logs:ListTagsForResource"]
+    resources = ["arn:aws:logs:${var.aws_region}:${var.account_id}:log-group:/aws/lambda/${var.project_name}-*"]
+  }
+
+  # DescribeLogGroups is a list call: the simulator denies it on any log-group
+  # ARN, so it needs "*". Read-only (names and settings, no log contents).
+  statement {
+    sid       = "ListLogGroups"
+    actions   = ["logs:DescribeLogGroups"]
+    resources = ["*"]
   }
 
   # ---- stage 6b: drift monitor schedule (the Lambda, roles, log group and
@@ -834,5 +875,298 @@ data "aws_iam_policy_document" "github_actions" {
 resource "aws_iam_role_policy" "github_actions" {
   name   = "terraform-plan-readonly"
   role   = aws_iam_role.github_actions.id
+  policy = data.aws_iam_policy_document.github_actions.json
+}
+
+# -----------------------------------------------------------------------------
+# Pipeline role: run-pipeline.yml (continuous training)
+# -----------------------------------------------------------------------------
+# Exactly what scripts/run_pipeline.py does: read the Terraform outputs, upload
+# the step code, create/update this one pipeline and start it, run as the
+# SageMaker execution role. It can't approve or deploy anything: registered
+# versions still wait for a human (PendingManualApproval).
+
+resource "aws_iam_role" "github_pipeline" {
+  name               = "${var.project_name}-github-pipeline"
+  description        = "Upsert and start the SageMaker pipeline from GitHub Actions (${var.github_repo}, environment pipeline)"
+  assume_role_policy = data.aws_iam_policy_document.github_assume["pipeline"].json
+}
+
+data "aws_iam_policy_document" "github_pipeline" {
+  # terraform init + terraform output: list the state bucket, read the state
+  # (read only: output takes no lock)
+  statement {
+    sid       = "ListState"
+    actions   = ["s3:ListBucket"]
+    resources = ["arn:aws:s3:::${var.state_bucket_name}"]
+  }
+
+  statement {
+    sid       = "ReadState"
+    actions   = ["s3:GetObject"]
+    resources = ["arn:aws:s3:::${var.state_bucket_name}/*.tfstate"]
+  }
+
+  # Upload features.py / evaluate.py for the pipeline steps; nothing else is
+  # writable
+  statement {
+    sid       = "UploadStepCode"
+    actions   = ["s3:PutObject"]
+    resources = ["${var.artifacts_bucket_arn}/pipeline/code/*"]
+  }
+
+  # Create or update (upsert) and start this one pipeline. Executions are
+  # authorized on the pipeline's ARN.
+  statement {
+    sid = "UpsertAndStartPipeline"
+    actions = [
+      "sagemaker:DescribePipeline",
+      "sagemaker:CreatePipeline",
+      "sagemaker:UpdatePipeline",
+      "sagemaker:StartPipelineExecution",
+      "sagemaker:AddTags",
+      "sagemaker:ListTags",
+    ]
+    resources = ["${local.sagemaker_arn_prefix}:pipeline/${var.pipeline_name}"]
+  }
+
+  # run_pipeline.py checks the project's MLflow App is ready before starting
+  # (ARN ends in a generated ID, so not narrowable by name). Read-only.
+  statement {
+    sid       = "CheckMlflowApp"
+    actions   = ["sagemaker:DescribeMlflowApp"]
+    resources = ["${local.sagemaker_arn_prefix}:mlflow-app/*"]
+  }
+
+  # The pipeline (and its jobs) run as the SageMaker execution role
+  statement {
+    sid       = "PassExecutionRole"
+    actions   = ["iam:PassRole"]
+    resources = [aws_iam_role.sagemaker_execution.arn]
+
+    condition {
+      test     = "StringEquals"
+      variable = "iam:PassedToService"
+      values   = ["sagemaker.amazonaws.com"]
+    }
+  }
+}
+
+resource "aws_iam_role_policy" "github_pipeline" {
+  name   = "run-pipeline"
+  role   = aws_iam_role.github_pipeline.id
+  policy = data.aws_iam_policy_document.github_pipeline.json
+}
+
+# -----------------------------------------------------------------------------
+# Apply role: terraform-apply.yml (manual, typed "apply")
+# -----------------------------------------------------------------------------
+# Full control of THIS project's resources and nothing else: each statement is
+# limited to the project's names (<project>-*, the two buckets, the GitHub
+# OIDC provider). Plus the plan role's read access (attached below).
+#
+# Be clear about what that means: it can create and edit IAM roles named
+# <project>-* and their inline policies, so it can give those roles more
+# permissions; it is a powerful role by nature (Terraform manages IAM). What
+# keeps it safe: it is only trusted by the terraform-apply environment
+# (restrict it to main and add required reviewers in GitHub), the workflow
+# only runs on a typed "apply", it applies the plan it just printed, and the
+# only managed policy it may attach is AWSGlueServiceRole.
+#
+# The first apply in each new sandbox still runs from the laptop: this role
+# (and the OIDC provider) are created by that apply.
+
+resource "aws_iam_role" "github_apply" {
+  name               = "${var.project_name}-github-apply"
+  description        = "terraform apply from GitHub Actions (${var.github_repo}, environment terraform-apply)"
+  assume_role_policy = data.aws_iam_policy_document.github_assume["apply"].json
+}
+
+locals {
+  logs_arn_prefix = "arn:aws:logs:${var.aws_region}:${var.account_id}"
+}
+
+data "aws_iam_policy_document" "github_apply" {
+  # State: read, write, lock
+  statement {
+    sid       = "TerraformState"
+    actions   = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"]
+    resources = ["arn:aws:s3:::${var.state_bucket_name}/*"]
+  }
+
+  # The state bucket also matches <project>-*; it must never be deleted or
+  # opened up by an apply
+  statement {
+    sid       = "ProtectStateBucket"
+    effect    = "Deny"
+    actions   = ["s3:DeleteBucket", "s3:PutBucketPolicy", "s3:DeleteBucketPolicy", "s3:PutBucketPublicAccessBlock"]
+    resources = ["arn:aws:s3:::${var.state_bucket_name}"]
+  }
+
+  # The data and artifacts buckets: create, configure (versioning,
+  # encryption, public access block, tags), delete
+  statement {
+    sid       = "ManageProjectBuckets"
+    actions   = ["s3:*"]
+    resources = local.bucket_arns
+  }
+
+  # The Glue job script Terraform uploads
+  statement {
+    sid       = "ManageGlueScript"
+    actions   = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:GetObjectTagging", "s3:PutObjectTagging"]
+    resources = ["${var.artifacts_bucket_arn}/scripts/glue/*"]
+  }
+
+  # IAM roles named <project>-* and their inline policies
+  statement {
+    sid = "ManageProjectRoles"
+    actions = [
+      "iam:CreateRole", "iam:DeleteRole", "iam:GetRole", "iam:UpdateRole", "iam:UpdateRoleDescription",
+      "iam:UpdateAssumeRolePolicy", "iam:TagRole", "iam:UntagRole", "iam:ListRoleTags",
+      "iam:PutRolePolicy", "iam:DeleteRolePolicy", "iam:GetRolePolicy", "iam:ListRolePolicies",
+      "iam:ListAttachedRolePolicies", "iam:ListInstanceProfilesForRole",
+    ]
+    resources = ["arn:aws:iam::${var.account_id}:role/${var.project_name}-*"]
+  }
+
+  # The only managed policy any project role uses (the Glue job role)
+  statement {
+    sid       = "AttachGlueServicePolicyOnly"
+    actions   = ["iam:AttachRolePolicy", "iam:DetachRolePolicy"]
+    resources = ["arn:aws:iam::${var.account_id}:role/${var.project_name}-*"]
+
+    condition {
+      test     = "ArnEquals"
+      variable = "iam:PolicyARN"
+      values   = ["arn:aws:iam::aws:policy/service-role/AWSGlueServiceRole"]
+    }
+  }
+
+  statement {
+    sid = "ManageGithubOidcProvider"
+    actions = [
+      "iam:CreateOpenIDConnectProvider", "iam:DeleteOpenIDConnectProvider", "iam:GetOpenIDConnectProvider",
+      "iam:UpdateOpenIDConnectProviderThumbprint", "iam:AddClientIDToOpenIDConnectProvider",
+      "iam:RemoveClientIDFromOpenIDConnectProvider", "iam:TagOpenIDConnectProvider", "iam:UntagOpenIDConnectProvider",
+    ]
+    resources = [aws_iam_openid_connect_provider.github.arn]
+  }
+
+  # Lambdas, Glue, SageMaker (MLflow App) and Scheduler run as project roles;
+  # attaching a role to them counts as passing it
+  statement {
+    sid       = "PassProjectRolesToServices"
+    actions   = ["iam:PassRole"]
+    resources = ["arn:aws:iam::${var.account_id}:role/${var.project_name}-*"]
+
+    condition {
+      test     = "StringEquals"
+      variable = "iam:PassedToService"
+      values   = ["lambda.amazonaws.com", "glue.amazonaws.com", "sagemaker.amazonaws.com", "scheduler.amazonaws.com"]
+    }
+  }
+
+  statement {
+    sid       = "ManageGlueJob"
+    actions   = ["glue:CreateJob", "glue:UpdateJob", "glue:DeleteJob", "glue:GetJob", "glue:TagResource", "glue:UntagResource", "glue:GetTags"]
+    resources = ["arn:aws:glue:${var.aws_region}:${var.account_id}:job/${var.project_name}-*"]
+  }
+
+  statement {
+    sid = "ManageModelPackageGroup"
+    actions = [
+      "sagemaker:CreateModelPackageGroup", "sagemaker:DeleteModelPackageGroup", "sagemaker:DescribeModelPackageGroup",
+      "sagemaker:AddTags", "sagemaker:DeleteTags", "sagemaker:ListTags",
+    ]
+    resources = ["${local.sagemaker_arn_prefix}:model-package-group/${var.project_name}-*"]
+  }
+
+  # MLflow App ARNs end in a generated ID, so they can't be matched by name.
+  # Mutating calls are limited by the Project tag Terraform puts on
+  # everything instead, so apps left in a recycled sandbox by someone else
+  # can't be changed or deleted.
+  statement {
+    sid       = "CreateProjectMlflowApp"
+    actions   = ["sagemaker:CreateMlflowApp", "sagemaker:AddTags"]
+    resources = ["${local.sagemaker_arn_prefix}:mlflow-app/*"]
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:RequestTag/Project"
+      values   = [var.project_name]
+    }
+  }
+
+  statement {
+    sid       = "ManageProjectMlflowApp"
+    actions   = ["sagemaker:UpdateMlflowApp", "sagemaker:DeleteMlflowApp", "sagemaker:AddTags", "sagemaker:DeleteTags"]
+    resources = ["${local.sagemaker_arn_prefix}:mlflow-app/*"]
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:ResourceTag/Project"
+      values   = [var.project_name]
+    }
+  }
+
+  statement {
+    sid       = "ManageProjectLambdas"
+    actions   = ["lambda:*"]
+    resources = ["arn:aws:lambda:${var.aws_region}:${var.account_id}:function:${var.project_name}-*"]
+  }
+
+  statement {
+    sid       = "ManageProjectRules"
+    actions   = ["events:*"]
+    resources = ["arn:aws:events:${var.aws_region}:${var.account_id}:rule/${var.project_name}-*"]
+  }
+
+  statement {
+    sid       = "ManageProjectSchedules"
+    actions   = ["scheduler:*"]
+    resources = ["arn:aws:scheduler:${var.aws_region}:${var.account_id}:schedule/default/${var.project_name}-*"]
+  }
+
+  statement {
+    sid       = "ManageAlertsTopic"
+    actions   = ["sns:*"]
+    resources = ["arn:aws:sns:${var.aws_region}:${var.account_id}:${var.project_name}-*"]
+  }
+
+  # Subscription calls without resource-level permissions (email changes
+  # replace the subscription)
+  statement {
+    sid       = "ManageSubscriptions"
+    actions   = ["sns:GetSubscriptionAttributes", "sns:SetSubscriptionAttributes", "sns:Unsubscribe"]
+    resources = ["*"]
+  }
+
+  statement {
+    sid       = "ManageProjectAlarms"
+    actions   = ["cloudwatch:PutMetricAlarm", "cloudwatch:DeleteAlarms", "cloudwatch:DescribeAlarms", "cloudwatch:TagResource", "cloudwatch:UntagResource", "cloudwatch:ListTagsForResource"]
+    resources = ["arn:aws:cloudwatch:${var.aws_region}:${var.account_id}:alarm:${var.project_name}-*"]
+  }
+
+  statement {
+    sid = "ManageProjectLogGroups"
+    actions = [
+      "logs:CreateLogGroup", "logs:DeleteLogGroup", "logs:PutRetentionPolicy", "logs:DeleteRetentionPolicy",
+      "logs:TagResource", "logs:UntagResource", "logs:ListTagsForResource", "logs:TagLogGroup", "logs:UntagLogGroup",
+    ]
+    resources = ["${local.logs_arn_prefix}:log-group:/aws/lambda/${var.project_name}-*"]
+  }
+}
+
+resource "aws_iam_role_policy" "github_apply" {
+  name   = "terraform-apply"
+  role   = aws_iam_role.github_apply.id
+  policy = data.aws_iam_policy_document.github_apply.json
+}
+
+# Applying starts with a refresh: the same read access as the plan role
+resource "aws_iam_role_policy" "github_apply_read" {
+  name   = "terraform-plan-readonly"
+  role   = aws_iam_role.github_apply.id
   policy = data.aws_iam_policy_document.github_actions.json
 }

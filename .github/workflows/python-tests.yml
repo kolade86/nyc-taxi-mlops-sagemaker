@@ -9,7 +9,7 @@ on:
       - 'scripts/**'
       - 'tests/**'
       - 'requirements-dev.txt'
-      - '.github/workflows/python-tests.yml'
+      - '.github/**' # tests/test_cicd.py checks the workflows and actions
 
 permissions:
   contents: read

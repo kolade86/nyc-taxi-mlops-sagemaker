@@ -1,0 +1,92 @@
+name: Assume an AWS role via GitHub OIDC
+description: >-
+  Checks the repo variables, assumes <PROJECT_NAME>-<role> in AWS_ACCOUNT_ID,
+  and turns the usual assume-role failure after a sandbox expires into an
+  obvious message.
+
+# Composite actions can't read the vars context, so the workflow passes the
+# repo variables in.
+inputs:
+  account-id:
+    description: vars.AWS_ACCOUNT_ID
+    required: true
+  region:
+    description: vars.AWS_REGION
+    required: true
+  project:
+    description: vars.PROJECT_NAME
+    required: true
+  role:
+    description: Role name after the project prefix, e.g. github-actions
+    required: true
+  session-name:
+    description: Role session name (shows in CloudTrail)
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Check required repo variables
+      shell: bash
+      env:
+        ACCOUNT_ID: ${{ inputs.account-id }}
+        REGION: ${{ inputs.region }}
+        PROJECT: ${{ inputs.project }}
+      run: |
+        MISSING=""
+        if [ -z "${ACCOUNT_ID}" ]; then MISSING="${MISSING} AWS_ACCOUNT_ID"; fi
+        if [ -z "${REGION}" ];     then MISSING="${MISSING} AWS_REGION"; fi
+        if [ -z "${PROJECT}" ];    then MISSING="${MISSING} PROJECT_NAME"; fi
+        if [ -n "${MISSING}" ]; then
+          echo "::error::Missing required repo variables:${MISSING}"
+          exit 1
+        fi
+        echo "Project: ${PROJECT}  Region: ${REGION}  Account: ****${ACCOUNT_ID#"${ACCOUNT_ID%????}"}"
+
+    - name: Assume ${{ inputs.project }}-${{ inputs.role }}
+      id: assume
+      continue-on-error: true
+      uses: aws-actions/configure-aws-credentials@v6
+      with:
+        role-to-assume: arn:aws:iam::${{ inputs.account-id }}:role/${{ inputs.project }}-${{ inputs.role }}
+        aws-region: ${{ inputs.region }}
+        role-session-name: ${{ inputs.session-name }}
+
+    # The sandbox lasts 8 hours. Afterwards the account in AWS_ACCOUNT_ID is
+    # gone, and every workflow fails right here with a generic
+    # "Not authorized to perform sts:AssumeRoleWithWebIdentity".
+    - name: Explain an assume-role failure
+      if: steps.assume.outcome == 'failure'
+      shell: bash
+      env:
+        ACCOUNT_ID: ${{ inputs.account-id }}
+        ROLE: ${{ inputs.project }}-${{ inputs.role }}
+      run: |
+        MASKED="****${ACCOUNT_ID#"${ACCOUNT_ID%????}"}"
+        echo "::error title=Could not assume ${ROLE}::AWS_ACCOUNT_ID (${MASKED}) may be from an expired sandbox. Start a new sandbox, run ./terraform/bootstrap-backend.sh and terraform apply from your laptop, then: gh variable set AWS_ACCOUNT_ID --body <new account id>"
+        {
+          echo "## Could not assume \`${ROLE}\` in account ${MASKED}"
+          echo ""
+          echo "**AWS_ACCOUNT_ID may be from an expired sandbox.** Sandboxes are wiped after 8 hours,"
+          echo "and the repo variable still points at the old account."
+          echo ""
+          echo "1. Start a new sandbox session and \`aws configure\` its credentials."
+          echo "2. \`./terraform/bootstrap-backend.sh\` then \`terraform -chdir=terraform/environments/dev apply\` (from the laptop: it creates the CI roles)."
+          echo "3. \`gh variable set AWS_ACCOUNT_ID --body <new account id>\` and re-run this workflow."
+          echo ""
+          echo "Other causes, if the sandbox is current: the role hasn't been created yet (step 2),"
+          echo "or this job's GitHub environment isn't the one the role trusts."
+        } >> "$GITHUB_STEP_SUMMARY"
+        exit 1
+
+    - name: Confirm the account
+      shell: bash
+      env:
+        ACCOUNT_ID: ${{ inputs.account-id }}
+      run: |
+        ACTUAL="$(aws sts get-caller-identity --query Account --output text)"
+        if [ "${ACTUAL}" != "${ACCOUNT_ID}" ]; then
+          echo "::error::Assumed a role in ${ACTUAL}, expected ${ACCOUNT_ID}"
+          exit 1
+        fi
+        echo "Assumed $(aws sts get-caller-identity --query Arn --output text | sed 's/[0-9]\{12\}/****/')"
