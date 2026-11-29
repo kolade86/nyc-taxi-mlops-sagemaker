@@ -166,6 +166,7 @@ pytest
 
 - Glue (EMRFS) writes a `processed_$folder$` marker object at the bucket root next to `processed/`; the Glue role allows Put/Delete on that exact key only.
 - On Windows, Python can pick up a different `terraform.exe` from `C:\Windows\System32` than your shell does; the scripts use the one on PATH, or set `TERRAFORM_BIN=/path/to/terraform` (or pass `--bucket`).
+- The pipeline's Register step always calls `CreateModelPackageGroup` (with tags) on the group Terraform already created; the SageMaker role allows Create/Describe/AddTags on that one group's ARN only.
 
 ## License
 
