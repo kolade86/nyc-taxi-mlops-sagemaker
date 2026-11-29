@@ -683,12 +683,21 @@ resource "aws_iam_openid_connect_provider" "github" {
 # branch in GitHub (Settings > Environments > Deployment branches; see
 # README): that is enforced by GitHub, so a workflow added on another branch
 # can't use the environment, and with it the role.
+#
+# Subject format: this repository uses GitHub's immutable OIDC subject, which
+# carries the owner and repository IDs next to the names:
+#   repo:<owner>@<owner_id>/<repo>@<repo_id>:environment:<env>
+# Matching it exactly (StringEquals, no wildcards) means a repository that
+# later takes over the name, but not the IDs, is not trusted.
 locals {
   github_environments = {
     plan     = "terraform-plan"
     pipeline = "pipeline"
     apply    = "terraform-apply"
   }
+  github_owner          = split("/", var.github_repo)[0]
+  github_repo_name      = split("/", var.github_repo)[1]
+  github_subject_prefix = "repo:${local.github_owner}@${var.github_owner_id}/${local.github_repo_name}@${var.github_repo_id}"
 }
 
 data "aws_iam_policy_document" "github_assume" {
@@ -708,11 +717,11 @@ data "aws_iam_policy_document" "github_assume" {
       values   = ["sts.amazonaws.com"]
     }
 
-    # This repository, this one environment; nothing else
+    # This repository (by name and ID), this one environment; nothing else
     condition {
       test     = "StringEquals"
       variable = "token.actions.githubusercontent.com:sub"
-      values   = ["repo:${var.github_repo}:environment:${each.value}"]
+      values   = ["${local.github_subject_prefix}:environment:${each.value}"]
     }
   }
 }

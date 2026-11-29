@@ -82,3 +82,8 @@ output "drift_alarm_name" {
   description = "CloudWatch alarm on MaxFeatureDrift (email via the alerts topic)"
   value       = module.monitoring.alarm_name
 }
+
+output "github_oidc_subjects" {
+  description = "Exact OIDC subjects the CI roles trust; compare with the sub in CloudTrail if an assume-role fails"
+  value       = module.iam.github_oidc_subjects
+}

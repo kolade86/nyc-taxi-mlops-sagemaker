@@ -47,3 +47,8 @@ output "github_apply_role_arn" {
   description = "Role terraform-apply.yml assumes (GitHub environment terraform-apply)"
   value       = aws_iam_role.github_apply.arn
 }
+
+output "github_oidc_subjects" {
+  description = "Exact OIDC subjects each CI role trusts (immutable format with owner and repo IDs)"
+  value       = { for k, env in local.github_environments : k => "${local.github_subject_prefix}:environment:${env}" }
+}

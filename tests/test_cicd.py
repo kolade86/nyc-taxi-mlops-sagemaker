@@ -57,7 +57,38 @@ def test_each_workflow_uses_the_environment_its_role_trusts(name, environment, r
     assert job["environment"] == environment
     assert oidc_step(job)["with"]["role"] == role
     assert terraform_trust()[role] == environment  # the trust in terraform/modules/iam
-    assert 'values   = ["repo:${var.github_repo}:environment:${each.value}"]' in IAM
+    # the role trusts exactly the subject GitHub issues for this job
+    assert trusted_subject(environment) == f"{OBSERVED_PREFIX}:environment:{environment}"
+
+
+# The subject prefix GitHub issues for this repository (immutable format with
+# owner and repo IDs), as seen in CloudTrail for the failed Run Pipeline
+# assume-role on 2026-11-29 and returned by
+# gh api repos/kolade86/nyc-taxi-mlops-sagemaker/actions/oidc/customization/sub
+OBSERVED_PREFIX = "repo:kolade86@89594848/nyc-taxi-mlops-sagemaker@1475998300"
+
+
+def variable_default(name):
+    text = (ROOT / "terraform" / "environments" / "dev" / "variables.tf").read_text(encoding="utf-8")
+    block = text.split(f'variable "{name}" {{', 1)[1].split("\n}", 1)[0]
+    return re.search(r'default\s*=\s*"([^"]+)"', block).group(1)
+
+
+def trusted_subject(environment):
+    """Rebuild the trust policy's sub value the way terraform/modules/iam does."""
+    assert 'values   = ["${local.github_subject_prefix}:environment:${each.value}"]' in IAM
+    assert 'test     = "StringEquals"' in IAM  # exact match, no wildcards
+    assert ('github_subject_prefix = "repo:${local.github_owner}@${var.github_owner_id}/'
+            '${local.github_repo_name}@${var.github_repo_id}"') in IAM
+    owner, repo = variable_default("github_repo").split("/")
+    prefix = f"repo:{owner}@{variable_default('github_owner_id')}/{repo}@{variable_default('github_repo_id')}"
+    return f"{prefix}:environment:{environment}"
+
+
+def test_trust_has_no_wildcards_or_name_only_subjects():
+    trust = IAM.split('data "aws_iam_policy_document" "github_assume" {', 1)[1].split("\n}\n", 1)[0]
+    assert "StringLike" not in trust and "*" not in trust
+    assert ":${var.github_repo}:" not in trust  # never the name-only (recyclable) form
 
 
 @pytest.mark.parametrize("name", ["terraform-plan.yml", "run-pipeline.yml", "terraform-apply.yml"])
@@ -139,3 +170,13 @@ def test_run_pipeline_job_summary(tmp_path, monkeypatch):
     monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
     RP.write_github_summary(arn, args)
     assert arn in summary.read_text()
+
+
+def test_assume_role_failure_shows_how_to_check_the_sub_claim():
+    action = yaml.safe_load((ROOT / ".github" / "actions" / "aws-oidc" / "action.yml").read_text(encoding="utf-8"))
+    explain = next(s for s in action["runs"]["steps"] if s["name"] == "Explain an assume-role failure")
+    run = explain["run"]
+    assert "AttributeKey=EventName,AttributeValue=AssumeRoleWithWebIdentity" in run
+    assert "userName" in run  # the sub AWS received
+    assert "output github_oidc_subjects" in run and "sub_claim_prefix" in run
+    assert explain["env"]["REGION"] == "${{ inputs.region }}"
