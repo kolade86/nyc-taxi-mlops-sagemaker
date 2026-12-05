@@ -1,0 +1,38 @@
+== arn:aws:sagemaker:us-east-1:851725173086:pipeline/nyc-taxi-mlops-dev-zone-demand/execution/n92n71acyxbr
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+|                                                                                      ListPipelineExecutionSteps                                                                                       |
++--------------------------------------------------------------------------------------------------------------------------------------------------------------------+------------+---------------------+
+|                                                                               reason                                                                               |  status    |        step         |
++--------------------------------------------------------------------------------------------------------------------------------------------------------------------+------------+---------------------+
+|  Baseline gate failed: challenger MAE 4.9579 is 3.48% below the same-hour-last-week baseline MAE 5.1365; at least 5.00% required, short by 1.52%. Not registered.  |  Failed    |  BaselineGateFailed |
+|  None                                                                                                                                                              |  Succeeded |  BaselineGate       |
+|  None                                                                                                                                                              |  Succeeded |  Evaluate           |
+|  None                                                                                                                                                              |  Succeeded |  Train              |
+|  None                                                                                                                                                              |  Succeeded |  Features           |
++--------------------------------------------------------------------------------------------------------------------------------------------------------------------+------------+---------------------+
+== arn:aws:sagemaker:us-east-1:851725173086:pipeline/nyc-taxi-mlops-dev-zone-demand/execution/nozwdutnz9tn
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+|                                                                                      ListPipelineExecutionSteps                                                                                      |
++-------------------------------------------------------------------------------------------------------------------------------------------------------------------+------------+---------------------+
+|                                                                              reason                                                                               |  status    |        step         |
++-------------------------------------------------------------------------------------------------------------------------------------------------------------------+------------+---------------------+
+|  Champion gate failed (loss): challenger MAE 4.7758 vs champion v2 MAE 4.6486: 2.74% worse; at least 0.00% improvement required, short by 2.74%. Not registered.  |  Failed    |  ChampionGateFailed |
+|  None                                                                                                                                                             |  Succeeded |  ChampionGate       |
+|  None                                                                                                                                                             |  Succeeded |  BaselineGate       |
+|  None                                                                                                                                                             |  Succeeded |  Evaluate           |
+|  None                                                                                                                                                             |  Succeeded |  Train              |
+|  None                                                                                                                                                             |  Succeeded |  Features           |
++-------------------------------------------------------------------------------------------------------------------------------------------------------------------+------------+---------------------+
+== arn:aws:sagemaker:us-east-1:851725173086:pipeline/nyc-taxi-mlops-dev-zone-demand/execution/o1o3ofcb4p3p
+-----------------------------------------
+|      ListPipelineExecutionSteps       |
++--------+-------------+----------------+
+| reason |   status    |     step       |
++--------+-------------+----------------+
+|  None  |  Succeeded  |  Register      |
+|  None  |  Succeeded  |  ChampionGate  |
+|  None  |  Succeeded  |  BaselineGate  |
+|  None  |  Succeeded  |  Evaluate      |
+|  None  |  Succeeded  |  Train         |
+|  None  |  Succeeded  |  Features      |
++--------+-------------+----------------+
