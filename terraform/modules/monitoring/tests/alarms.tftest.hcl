@@ -12,6 +12,10 @@ variables {
   artifacts_bucket_name = "nyc-taxi-mlops-dev-000000000000-artifacts"
   metric_namespace      = "nyc-taxi-mlops/drift"
   alerts_topic_arn      = "arn:aws:sns:us-east-1:000000000000:nyc-taxi-mlops-dev-alerts"
+
+  baseline_function_name   = "nyc-taxi-mlops-dev-drift-baseline"
+  baseline_lambda_role_arn = "arn:aws:iam::000000000000:role/nyc-taxi-mlops-dev-drift-baseline-lambda"
+  model_package_group_name = "nyc-taxi-mlops-dev-zone-demand"
 }
 
 run "alarm_on_max_feature_drift_to_the_alerts_topic" {
@@ -79,5 +83,46 @@ run "lambda_and_hourly_schedule" {
   assert {
     condition     = aws_scheduler_schedule.drift.target[0].role_arn == var.scheduler_role_arn
     error_message = "the schedule must invoke the Lambda with the scheduler role"
+  }
+}
+
+run "baseline_built_when_the_endpoint_reaches_in_service" {
+  command = plan
+
+  assert {
+    condition = jsondecode(aws_cloudwatch_event_rule.endpoint_in_service.event_pattern) == {
+      source      = ["aws.sagemaker"]
+      detail-type = ["SageMaker Endpoint State Change"]
+      detail = {
+        EndpointName   = ["nyc-taxi-mlops-dev-zone-demand"]
+        EndpointStatus = ["IN_SERVICE", "InService"]
+      }
+    }
+    error_message = "the rule must match this endpoint reaching InService, and nothing else"
+  }
+
+  assert {
+    condition     = aws_lambda_function.baseline.handler == "baseline_lambda.handler" && aws_lambda_function.baseline.role == var.baseline_lambda_role_arn
+    error_message = "the rule's Lambda runs baseline_lambda.handler as the baseline role"
+  }
+
+  assert {
+    condition     = aws_lambda_function.baseline.environment[0].variables["ENDPOINT_NAME"] == aws_lambda_function.drift.environment[0].variables["ENDPOINT_NAME"] && aws_lambda_function.baseline.environment[0].variables["BASELINE_PREFIX"] == aws_lambda_function.drift.environment[0].variables["BASELINE_PREFIX"] && aws_lambda_function.baseline.environment[0].variables["ARTIFACTS_BUCKET"] == aws_lambda_function.drift.environment[0].variables["ARTIFACTS_BUCKET"]
+    error_message = "the baseline must be written where the drift check looks for it"
+  }
+
+  assert {
+    condition     = aws_lambda_function.baseline.environment[0].variables["MODEL_PACKAGE_GROUP"] == "nyc-taxi-mlops-dev-zone-demand"
+    error_message = "the Lambda must check the served model comes from our model package group"
+  }
+
+  assert {
+    condition     = aws_cloudwatch_metric_alarm.baseline_errors.metric_name == "Errors" && aws_cloudwatch_metric_alarm.baseline_errors.dimensions == tomap({ FunctionName = "nyc-taxi-mlops-dev-drift-baseline" })
+    error_message = "the alarm must watch the baseline Lambda's errors"
+  }
+
+  assert {
+    condition     = aws_cloudwatch_metric_alarm.baseline_errors.alarm_actions == toset([var.alerts_topic_arn]) && aws_cloudwatch_metric_alarm.baseline_errors.threshold == 1
+    error_message = "a failed build must email the alerts topic"
   }
 }

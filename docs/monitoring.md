@@ -24,12 +24,22 @@ EventBridge Scheduler (hourly, 5 min past)
   -> CloudWatch metrics  <project>/drift: FeatureDrift (per feature), MaxFeatureDrift, RowsAnalysed
   -> JSON report         s3://<artifacts>/monitoring/reports/YYYY/MM/DD/<time>-<ok|drift|skipped>.json
 CloudWatch alarm: MaxFeatureDrift >= 0.1 -> <project>-dev-alerts (email)
+
+Endpoint reaches InService (EventBridge "SageMaker Endpoint State Change")
+  -> Lambda src/monitoring/baseline_lambda.py
+       which version is served?          endpoint -> config -> model <endpoint>-vN
+                                         -> model package (version N of our group) -> pipeline run
+       baseline exists?                  yes: nothing to do
+       no: build it from that run's      s3://<artifacts>/pipeline/<name>/<execution>/features/{train,validation}/
+  -> s3://<artifacts>/monitoring/baseline/vN/baseline.json
+CloudWatch alarm: baseline Lambda errors -> <project>-dev-alerts (email)
 ```
 
 The check keeps Model Monitor's method (below), so the analysis in this
 document applies unchanged.
-- **Baseline:** `scripts/setup_drift_baseline.py` builds it from the deployed
-  version's own training rows.
+- **Baseline:** built automatically from the deployed version's own training
+  rows when the endpoint reaches InService (`src/monitoring/baseline.py`,
+  shared with the manual fallback `scripts/setup_drift_baseline.py`).
 - **On demand:** `scripts/run_drift_check.py` runs the check for any window.
 
 **Why pure Python and no numpy layer:** the distance only needs sorting and
@@ -37,7 +47,7 @@ one pass over two sorted lists. Each baseline feature is stored as its exact
 CDF (distinct values and cumulative counts: about 18,600 points, 0.5 MB for
 all 7 features), and checking a window takes well under a second. The
 AWS-managed "AWS SDK for pandas" layer would also work, but it adds about 45 MB
-and its own numpy/pandas versions for no gain. Pure Python keeps the Lambda two
+and its own numpy/pandas versions for no gain. Pure Python keeps the Lambdas a few
 small files, and lets the same `drift.py` run unchanged in the Lambda, in
 `drift_analysis.py` and in the tests.
 

@@ -38,6 +38,21 @@ variable "alerts_topic_arn" {
   type        = string
 }
 
+variable "baseline_function_name" {
+  description = "Name of the drift-baseline Lambda (<project>-<env>-drift-baseline)"
+  type        = string
+}
+
+variable "baseline_lambda_role_arn" {
+  description = "IAM role the drift-baseline Lambda runs as"
+  type        = string
+}
+
+variable "model_package_group_name" {
+  description = "Model package group the deployed versions come from (the baseline Lambda checks the served model belongs to it)"
+  type        = string
+}
+
 variable "drift_threshold" {
   description = "Drift distance at which a feature counts as drifted (Model Monitor's default comparison_threshold)"
   type        = number

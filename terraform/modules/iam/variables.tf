@@ -85,6 +85,11 @@ variable "drift_function_name" {
   type        = string
 }
 
+variable "baseline_function_name" {
+  description = "Name of the drift-baseline Lambda (for its log group ARN)"
+  type        = string
+}
+
 variable "drift_metric_namespace" {
   description = "CloudWatch namespace the drift Lambda may publish to (and only that one)"
   type        = string

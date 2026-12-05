@@ -5,6 +5,7 @@ hour by EventBridge Scheduler, or on demand by scripts/run_drift_check.py:
 
     1. find the deployed version (endpoint -> config -> model <endpoint>-vN)
        and load its baseline: s3://<artifacts>/monitoring/baseline/v<N>/baseline.json
+       (built automatically on InService by baseline_lambda.py)
     2. read the data capture records whose inference time falls in the window
        (default: the last hour) and parse each request's CSV rows
     3. per feature: drift distance against the baseline (src/monitoring/drift.py,
@@ -16,7 +17,7 @@ Too few rows in the window -> skipped (only RowsAnalysed is published), so
 the alarm on MaxFeatureDrift never fires on noise.
 
 Pure Python (standard library + boto3 from the Lambda runtime): no numpy
-layer needed, see drift.py.
+layer needed, see drift.py. baseline.py gives the baseline's key.
 
 Event (all optional):
     {"start": "2026-11-29T17:00:00Z", "end": "2026-11-29T18:00:00Z"}   or
@@ -36,6 +37,7 @@ from datetime import datetime, timedelta, timezone
 import boto3
 from botocore.exceptions import ClientError
 
+import baseline as B
 import drift
 
 logger = logging.getLogger()
@@ -195,14 +197,15 @@ def handler(event=None, context=None, s3=None, sm=None, cloudwatch=None, now=Non
             raise
         report.update(status="skipped", reason=f"endpoint {cfg['endpoint']} does not exist")
         return finish(report, cfg, s3, cloudwatch, rows=0, results=None, end=end, now=now)
-    baseline_key = f"{cfg['baseline_prefix']}v{version}/baseline.json"
+    baseline_key = B.baseline_key(version, cfg["baseline_prefix"])
     report.update(version=version, baseline=f"s3://{cfg['bucket']}/{baseline_key}")
     try:
         baseline = load_baseline(s3, cfg["bucket"], baseline_key)
     except ClientError as error:
         if error.response["Error"]["Code"] not in ("NoSuchKey", "404"):
             raise
-        report.update(status="skipped", reason=f"no baseline for version {version}: run scripts/setup_drift_baseline.py")
+        report.update(status="skipped", reason=(f"no baseline for version {version}: the baseline Lambda builds it when the endpoint "
+                                                  "reaches InService (check its logs and alarm); fallback: scripts/setup_drift_baseline.py"))
         return finish(report, cfg, s3, cloudwatch, rows=0, results=None, end=end, now=now)
 
     capture_base = f"{cfg['capture_prefix']}{cfg['endpoint']}/AllTraffic/"

@@ -28,6 +28,8 @@ locals {
   # Drift monitor (replaces Model Monitor)
   drift_function_name    = "${var.project_name}-${local.environment}-drift-check"
   drift_metric_namespace = "${var.project_name}/drift"
+  # Builds the deployed version's baseline when the endpoint reaches InService
+  baseline_function_name = "${var.project_name}-${local.environment}-drift-baseline"
 }
 
 data "aws_caller_identity" "current" {}
@@ -65,6 +67,7 @@ module "iam" {
 
   drift_function_name    = local.drift_function_name
   drift_metric_namespace = local.drift_metric_namespace
+  baseline_function_name = local.baseline_function_name
 }
 
 module "glue" {
@@ -120,4 +123,8 @@ module "monitoring" {
   artifacts_bucket_name = module.storage.artifacts_bucket_name
   metric_namespace      = local.drift_metric_namespace
   alerts_topic_arn      = module.deploy.alerts_topic_arn
+
+  baseline_function_name   = local.baseline_function_name
+  baseline_lambda_role_arn = module.iam.baseline_lambda_role_arn
+  model_package_group_name = module.registry.model_package_group_name
 }

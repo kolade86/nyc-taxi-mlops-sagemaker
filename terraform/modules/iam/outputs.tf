@@ -28,6 +28,11 @@ output "deploy_lambda_role_arn" {
   value       = aws_iam_role.deploy_lambda.arn
 }
 
+output "baseline_lambda_role_arn" {
+  description = "ARN of the role the drift-baseline Lambda runs as"
+  value       = aws_iam_role.baseline_lambda.arn
+}
+
 output "drift_lambda_role_arn" {
   description = "ARN of the role the drift-check Lambda runs as"
   value       = aws_iam_role.drift_lambda.arn

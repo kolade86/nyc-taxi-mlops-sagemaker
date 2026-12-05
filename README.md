@@ -53,9 +53,12 @@ flowchart LR
   G -->|≥ 5% better MAE| REG[Model Registry: PendingManualApproval]
   REG -->|a person approves| EB[EventBridge rule] --> DL[Deploy Lambda] --> EP[SageMaker endpoint]
   EP -->|100% data capture| CAP[(S3 datacapture/)]
+  EP -->|InService event| BL[Baseline Lambda] --> BASE[(S3 baseline/vN/)]
   SCH[EventBridge Scheduler, hourly] --> DRL[Drift Lambda]
   CAP --> DRL --> CW[CloudWatch metric + alarm] --> SNS[SNS email]
+  BASE --> DRL
   DL -.->|errors| CW
+  BL -.->|errors| CW
 
   subgraph GH[GitHub Actions, OIDC, one environment per role]
     PLAN[Terraform Plan] ~~~ RUN[Run Pipeline] ~~~ APPLY[Terraform Apply]
@@ -71,10 +74,10 @@ flowchart LR
 | **Pipeline and gate** | Features use only data at least 24 h old (lags, 7-day mean). Built-in XGBoost with `count:poisson`. Evaluate compares MAE/RMSE/WAPE with the baseline; the model is registered only if its MAE is ≥ 5% lower. | [src/pipeline/](src/pipeline/pipeline.py) |
 | **Tracking** | One MLflow run per pipeline execution: params, metrics, gate outcome, `evaluation.json`. The registered version carries `git_sha` and `mlflow_run_id`. | [evaluate.py](src/pipeline/evaluate.py) |
 | **Deployment** | Approval is the trigger. EventBridge → Lambda → model, endpoint config (100% data capture) → endpoint. Idempotent, with errors alarmed. | [src/deploy/](src/deploy/deploy_endpoint.py) |
-| **Monitoring** | An hourly Lambda compares captured requests with the training distribution (KS distance minus a small-sample allowance, threshold 0.1). It publishes CloudWatch metrics, writes JSON reports, and an alarm emails through SNS. | [src/monitoring/](src/monitoring/drift_lambda.py), [docs/monitoring.md](docs/monitoring.md) |
+| **Monitoring** | When the endpoint reaches InService, a Lambda builds the served version's baseline from its own training features (skipped if it exists; errors alarmed). An hourly Lambda compares captured requests with that baseline (KS distance minus a small-sample allowance, threshold 0.1). It publishes CloudWatch metrics, writes JSON reports, and an alarm emails through SNS. | [src/monitoring/](src/monitoring/drift_lambda.py), [docs/monitoring.md](docs/monitoring.md) |
 | **CI/CD** | PRs: checks, tests, `terraform test`, then a read-only plan in the job summary. Main: Run Pipeline (continuous training). Manual typed `apply`. No stored keys: OIDC, one role per GitHub environment. | [.github/workflows/](.github/workflows/) |
 
-114 pytest tests and 2 `terraform test` runs (mocked AWS) run on pull requests.
+143 pytest tests and 3 `terraform test` runs (mocked AWS) run on pull requests.
 
 ## Design decisions
 
@@ -85,6 +88,7 @@ flowchart LR
 | Built-in XGBoost, `count:poisson` | Targets are counts with 38–50% zeros; no custom container to maintain |
 | Gate against "same hour last week" | A model must beat the obvious seasonal rule before anyone looks at it |
 | Approval triggers deployment | The pipeline proposes, a person decides; one action, with an audit trail |
+| Drift baseline built on the endpoint's InService event | Fires after every create, update and rollback; the Lambda re-reads what is served and traces it to its training run, so the baseline can't belong to another version |
 | Serverless MLflow App | MLflow tracking servers are blocked in the sandbox; Apps are allowed and need no start/stop |
 | Own drift Lambda, pure Python | Model Monitor is closed to new customers; the same distance computed exactly from a 0.5 MB baseline |
 | OIDC roles per GitHub environment, ID-qualified subjects | No keys; each role is usable by one workflow job of this repository only |
@@ -111,7 +115,6 @@ flowchart LR
 | Limitation | Next step |
 |---|---|
 | One ml.m5.large endpoint instance, no autoscaling | Two or more instances across AZs, target-tracking autoscaling on invocations per instance |
-| The drift baseline is rebuilt by hand after each approval | Build it in the deploy Lambda (or on the approval event), so the drift check never lacks one |
 | Under-forecasts spikes: on the busiest 1% of zone-hours (≥ 272 trips) the forecast is 57 trips low on average; zone 161's busiest hours are 209 low | Event, weather and holiday features; a loss or quantile model that weights peaks; per-zone checks in the gate |
 | No model-quality monitoring with ground truth | Join captured predictions with the TLC month once published; track MAE vs baseline over time |
 | A PR that changes the CI roles' trust can't pass Plan until it's applied from the laptop | Apply trust changes first from the laptop, or keep a separate break-glass plan role |
@@ -123,7 +126,7 @@ flowchart LR
 2. `./terraform/bootstrap-backend.sh`, then `terraform apply` (from the laptop the first time: it creates the CI roles).
 3. `gh variable set AWS_ACCOUNT_ID`.
 4. `python scripts/ingest_data.py`, run the Glue job, then `python scripts/run_pipeline.py --wait` (or **Run Pipeline** in GitHub Actions).
-5. `python scripts/approve_model.py`: approval deploys the endpoint. Then `setup_drift_baseline.py` and the drift demo.
+5. `python scripts/approve_model.py`: approval deploys the endpoint, and its drift baseline is built automatically once it's InService. Then the drift demo.
 
 Detailed commands, the drift demo, CI/CD setup and Studio are in
 [docs/runbook.md](docs/runbook.md).
