@@ -47,10 +47,11 @@ flowchart LR
   PROC --> PIPE
 
   subgraph PIPE[SageMaker Pipeline]
-    F[Features] --> T[Train XGBoost] --> E[Evaluate vs baseline] --> G{Quality gate}
+    F[Features] --> T[Train XGBoost] --> E[Evaluate vs baseline and champion] --> G{Baseline gate} --> C{Champion gate}
   end
   E -.->|one run per execution| MLF[MLflow App]
-  G -->|≥ 5% better MAE| REG[Model Registry: PendingManualApproval]
+  C -->|≥ 5% better than baseline, no worse than champion| REG[Model Registry: PendingManualApproval]
+  REG -.->|latest Approved = champion| E
   REG -->|a person approves| EB[EventBridge rule] --> DL[Deploy Lambda] --> EP[SageMaker endpoint]
   EP -->|100% data capture| CAP[(S3 datacapture/)]
   EP -->|InService event| BL[Baseline Lambda] --> BASE[(S3 baseline/vN/)]
@@ -75,13 +76,13 @@ flowchart LR
 | Area | What happens | Where |
 |---|---|---|
 | **Data** | Three months of NYC yellow-taxi trips (Aug train, Sep test, Jan held out for drift). Files are pinned by SHA-256, size and row count, so every session uses identical bytes. Glue filters bad trips and builds a zone × hour grid with zero-trip hours filled in. | [config/](config/), [src/glue/](src/glue/zone_hourly.py) |
-| **Pipeline and gate** | Features use only data at least 24 h old (lags, 7-day mean). Built-in XGBoost with `count:poisson`. Evaluate compares MAE/RMSE/WAPE with the baseline; the model is registered only if its MAE is ≥ 5% lower. | [src/pipeline/](src/pipeline/pipeline.py) |
-| **Tracking** | One MLflow run per pipeline execution: params, metrics, gate outcome, `evaluation.json`. The registered version carries `git_sha` and `mlflow_run_id`. | [evaluate.py](src/pipeline/evaluate.py) |
+| **Pipeline and gates** | Features use only data at least 24 h old (lags, 7-day mean). Built-in XGBoost with `count:poisson`. Evaluate scores the new model (challenger), the baseline and the champion (latest Approved version, found at run time) on the same test rows. Registered only if its MAE is ≥ 5% below the baseline **and** no worse than the champion's; a failed gate says which and by how much. | [src/pipeline/](src/pipeline/pipeline.py) |
+| **Tracking** | One MLflow run per pipeline execution: params, metrics, both gate outcomes, `evaluation.json`. The registered version carries `git_sha`, `mlflow_run_id` and the champion comparison. | [evaluate.py](src/pipeline/evaluate.py) |
 | **Deployment** | Approval is the trigger. EventBridge → Lambda → model, endpoint config (100% data capture) → endpoint. Idempotent, with errors alarmed. | [src/deploy/](src/deploy/deploy_endpoint.py) |
 | **Monitoring** | When the endpoint reaches InService, a Lambda builds the served version's baseline from its own training features (skipped if it exists; errors alarmed). An hourly Lambda compares captured requests with that baseline (KS distance minus a small-sample allowance, threshold 0.1). It publishes CloudWatch metrics, writes JSON reports, and an alarm emails through SNS. A second hourly Lambda joins each prediction with the actual trips for its zone and hour (inference ID `<zone>\|<hour>`), computes MAE/RMSE/WAPE with the pipeline's own functions, and alarms if MAE is more than 1.25× the evaluation MAE. | [src/monitoring/](src/monitoring/drift_lambda.py), [docs/monitoring.md](docs/monitoring.md) |
 | **CI/CD** | PRs: checks, tests, `terraform test`, then a read-only plan in the job summary. Main: Run Pipeline (continuous training). Manual typed `apply`. No stored keys: OIDC, one role per GitHub environment. | [.github/workflows/](.github/workflows/) |
 
-179 pytest tests and 4 `terraform test` runs (mocked AWS) run on pull requests.
+207 pytest tests and 4 `terraform test` runs (mocked AWS) run on pull requests.
 
 ## Design decisions
 
@@ -91,6 +92,7 @@ flowchart LR
 | Data pinned by SHA-256 manifest | Identical inputs every session, so results are comparable across accounts |
 | Built-in XGBoost, `count:poisson` | Targets are counts with 38–50% zeros; no custom container to maintain |
 | Gate against "same hour last week" | A model must beat the obvious seasonal rule before anyone looks at it |
+| Second gate: no worse than the champion (latest Approved version) | Beating a naive rule isn't enough if production already has a better model. A tie passes: a retrain on the same data reproduces the champion exactly (MAE 4.6486 in every run), and a person still approves |
 | Approval triggers deployment | The pipeline proposes, a person decides; one action, with an audit trail |
 | Drift baseline built on the endpoint's InService event | Fires after every create, update and rollback; the Lambda re-reads what is served and traces it to its training run, so the baseline can't belong to another version |
 | Serverless MLflow App | MLflow tracking servers are blocked in the sandbox; Apps are allowed and need no start/stop |

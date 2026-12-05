@@ -64,11 +64,16 @@ def is_string_typed(value, types) -> bool:
     return False
 
 
+def all_steps(steps):
+    """Every step, including those nested in condition steps' branches."""
+    for s in steps:
+        yield s
+        if s["Type"] == "Condition":
+            yield from all_steps(s["Arguments"]["IfSteps"] + s["Arguments"]["ElseSteps"])
+
+
 def step(definition, name):
-    steps = {s["Name"]: s for s in definition["Steps"]}
-    gate = steps["QualityGate"]["Arguments"]
-    steps.update({s["Name"]: s for s in gate["IfSteps"] + gate["ElseSteps"]})
-    return steps[name]
+    return {s["Name"]: s for s in all_steps(definition["Steps"])}[name]
 
 
 def test_every_hyperparameter_is_string_typed(definition):
@@ -107,10 +112,67 @@ def test_other_string_fields_are_string_typed(definition):
 
 
 def test_gate_compares_numbers(definition):
-    condition = step(definition, "QualityGate")["Arguments"]["Conditions"][0]
+    condition = step(definition, "BaselineGate")["Arguments"]["Conditions"][0]
     assert condition["Type"] == "GreaterThanOrEqualTo"
+    assert condition["LeftValue"]["Std:JsonGet"]["Path"] == "improvement.mae_vs_baseline"
     assert condition["RightValue"] == {"Get": "Parameters.MinImprovement"}
     assert parameter_types(definition)["MinImprovement"] == "Float"
+
+
+# ---- champion-challenger ---------------------------------------------------------
+
+
+def test_min_champion_improvement_parameter(definition):
+    params = {p["Name"]: p for p in definition["Parameters"]}
+    assert params["MinChampionImprovement"]["Type"] == "Float"
+    assert params["MinChampionImprovement"]["DefaultValue"] == 0.0  # no worse than the champion
+
+
+def test_gates_run_in_order_and_both_must_pass(definition):
+    """Evaluate -> BaselineGate -> ChampionGate -> Register; each gate's else
+    branch is its own Fail step."""
+    top = [s["Name"] for s in definition["Steps"]]
+    assert top == ["Features", "Train", "Evaluate", "BaselineGate"]
+    baseline = step(definition, "BaselineGate")["Arguments"]
+    assert [s["Name"] for s in baseline["IfSteps"]] == ["ChampionGate"]
+    assert [s["Name"] for s in baseline["ElseSteps"]] == ["BaselineGateFailed"]
+    champion = step(definition, "ChampionGate")["Arguments"]
+    assert [s["Name"] for s in champion["IfSteps"]] == ["Register"]
+    assert [s["Name"] for s in champion["ElseSteps"]] == ["ChampionGateFailed"]
+
+
+def test_champion_gate_condition(definition):
+    (condition,) = step(definition, "ChampionGate")["Arguments"]["Conditions"]
+    assert condition["Type"] == "Or"
+    no_champion, comparison = condition["Conditions"]
+    assert no_champion["Type"] == "Equals"
+    assert no_champion["LeftValue"]["Std:JsonGet"]["Path"] == "champion.version" and no_champion["RightValue"] == 0
+    assert comparison["Type"] == "GreaterThanOrEqualTo"
+    assert comparison["LeftValue"]["Std:JsonGet"]["Path"] == "champion_gate.improvement_mae"
+    assert comparison["RightValue"] == {"Get": "Parameters.MinChampionImprovement"}
+
+
+def test_fail_messages_come_from_the_evaluation(definition):
+    """evaluate.py writes each gate's message (which gate, by how much)."""
+    baseline = step(definition, "BaselineGateFailed")["Arguments"]["ErrorMessage"]
+    champion = step(definition, "ChampionGateFailed")["Arguments"]["ErrorMessage"]
+    assert baseline["Std:JsonGet"]["Path"] == "quality_gate.message"
+    assert champion["Std:JsonGet"]["Path"] == "champion_gate.message"
+
+
+def test_evaluate_gets_champion_arguments(definition):
+    args = step(definition, "Evaluate")["Arguments"]["AppSpecification"]["ContainerArguments"]
+    pairs = dict(zip(args[::2], args[1::2]))
+    assert pairs["--model-package-group"] == "test-zone-demand"   # looked up at run time
+    assert pairs["--region"] == "us-east-1"
+    assert pairs["--min-champion-improvement"] == {"Std:Join": {"On": "", "Values": [{"Get": "Parameters.MinChampionImprovement"}]}}
+    assert pairs["--min-improvement"] == {"Std:Join": {"On": "", "Values": [{"Get": "Parameters.MinImprovement"}]}}
+
+
+def test_register_records_the_champion_comparison(definition):
+    meta = step(definition, "Register")["Arguments"]["CustomerMetadataProperties"]
+    for key in ("champion_version", "champion_mae", "challenger_mae", "champion_gate"):
+        assert meta[key]["Std:JsonGet"]["Path"] == f"registry_metadata.{key}"
 
 
 # ---- stage 4: MLflow and per-execution outputs ---------------------------------

@@ -85,8 +85,10 @@ def test_parse_hyperparameters():
 
 
 def test_gate_outcome():
-    report = {"improvement": {"mae_vs_baseline": 0.095}}
-    assert E.gate_outcome(report, 0.05) == {"min_improvement": 0.05, "passed": True}
+    report = E.build_report([10, 10], [9.05, 9.05], [11, 9])  # model MAE 0.95, baseline MAE 1.0
+    passed = E.gate_outcome(report, 0.05)
+    assert passed["min_improvement"] == 0.05 and passed["passed"] is True
+    assert passed["message"].startswith("Baseline gate passed")
     assert E.gate_outcome(report, 0.10)["passed"] is False
 
 

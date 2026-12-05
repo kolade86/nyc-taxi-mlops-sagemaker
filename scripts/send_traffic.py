@@ -65,6 +65,21 @@ def payload_lines(rows: pd.DataFrame) -> list[str]:
     return rows[F.FEATURES].to_csv(header=False, index=False, lineterminator="\n").splitlines()
 
 
+# Data capture stamps a request a moment after it was sent, so a window that
+# ends at the last send time missed the final request (1,999 of 2,000 in the
+# 2026-12-05 demo). 60 s covers that with room to spare and is far too short
+# for other traffic to matter in the demo.
+WINDOW_END_PAD = timedelta(seconds=60)
+
+
+def check_window_args(first_send: datetime, last_send: datetime) -> str:
+    """--start/--end for the checks: from the first send (whole second) to
+    the last send plus WINDOW_END_PAD."""
+    start = first_send.replace(microsecond=0)
+    end = last_send.replace(microsecond=0) + WINDOW_END_PAD
+    return f"--start {start:%Y-%m-%dT%H:%M:%SZ} --end {end:%Y-%m-%dT%H:%M:%SZ}"
+
+
 def inference_ids(rows: pd.DataFrame) -> list[str]:
     """One "<zone>|<pickup hour>" per row: what that request forecasts."""
     return [inference_id(z, h) for z, h in zip(rows["PULocationID"], rows["pickup_hour"])]
@@ -121,9 +136,8 @@ def main(argv=None) -> int:
     ok = len(rows) - errors
     print(f"Done in {(time.time() - started) / 60:.1f} min: {ok:,} ok, {errors} failed"
           + (f", MAE vs actual {abs_err / ok:.2f}" if ok else ""))
-    window_end = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(seconds=1)
     print("Captured under s3://<artifacts>/datacapture/ (files appear a few minutes later).")
-    span = f"--start {window_start:%Y-%m-%dT%H:%M:%SZ} --end {window_end:%Y-%m-%dT%H:%M:%SZ}"
+    span = check_window_args(window_start, datetime.now(timezone.utc))
     print("Checks on exactly this traffic (wait ~3 minutes first):\n"
           f"  python scripts/run_drift_check.py {span}\n"
           f"  python scripts/run_quality_check.py {span}")
