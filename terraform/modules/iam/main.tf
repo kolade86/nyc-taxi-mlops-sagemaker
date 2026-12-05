@@ -144,6 +144,19 @@ data "aws_iam_policy_document" "sagemaker_execution" {
     ]
   }
 
+  # Champion-challenger (Evaluate step): find the latest Approved version.
+  # ListModelPackages has no resource-level permissions (the IAM simulator
+  # denies it on the group's and the versions' ARNs and allows it only on
+  # "*"); it returns version metadata (ARN, number, status), nothing else.
+  # The champion is then read with DescribeModelPackage (RegisterInProjectGroup,
+  # this group's versions only) and its model.tar.gz from the artifacts
+  # bucket (ReadWriteProjectObjects).
+  statement {
+    sid       = "FindChampionVersion"
+    actions   = ["sagemaker:ListModelPackages"]
+    resources = ["*"]
+  }
+
   # Pipelines tags the jobs and model packages it creates (with the
   # execution ARN); creating a resource with tags needs AddTags on it.
   statement {

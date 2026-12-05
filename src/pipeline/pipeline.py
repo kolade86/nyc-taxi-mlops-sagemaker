@@ -9,12 +9,17 @@ uploads the step scripts, upserts the pipeline and starts executions.
         lag features, writes train / validation / test CSVs
     Train (built-in XGBoost, count:poisson, early stopping on validation)
     Evaluate (processing, same XGBoost image)
-        MAE / RMSE / WAPE for the model and the "same hour last week"
-        baseline -> evaluation.json
-    QualityGate (condition)
-        model MAE at least MinImprovement (default 5%) below baseline MAE?
+        MAE / RMSE / WAPE for the model (challenger), the "same hour last
+        week" baseline and the champion (latest Approved version, found at
+        run time, scored on the same test rows) -> evaluation.json
+    BaselineGate (condition)
+        challenger MAE at least MinImprovement (default 5%) below baseline?
+        no  -> BaselineGateFailed, message says by how much
+    ChampionGate (condition)
+        no champion, or challenger MAE improvement over the champion at least
+        MinChampionImprovement (default 0: no worse; a tie passes)?
         yes -> Register (model package, PendingManualApproval)
-        no  -> Fail, with both MAEs in the message
+        no  -> ChampionGateFailed, message says by how much
 """
 
 from __future__ import annotations
@@ -41,7 +46,7 @@ from sagemaker.core.shapes import (
     ProcessingS3Output,
     S3DataSource,
 )
-from sagemaker.core.workflow.conditions import ConditionGreaterThanOrEqualTo
+from sagemaker.core.workflow.conditions import ConditionEquals, ConditionGreaterThanOrEqualTo, ConditionOr
 from sagemaker.core.workflow.execution_variables import ExecutionVariables
 from sagemaker.core.workflow.functions import Join, JsonGet
 from sagemaker.core.workflow.parameters import (
@@ -125,6 +130,11 @@ def build_pipeline(
     max_depth = ParameterInteger("MaxDepth", default_value=6)
     eta = ParameterFloat("Eta", default_value=0.1)
     min_improvement = ParameterFloat("MinImprovement", default_value=0.05)
+    # Champion gate: 1 - challenger MAE / champion MAE must be at least this.
+    # 0.0 = no worse than the champion (a tie passes: see docs/runbook.md,
+    # "Champion gate rule"); 0.01 would demand 1% better; -0.01 would
+    # tolerate 1% worse.
+    min_champion_improvement = ParameterFloat("MinChampionImprovement", default_value=0.0)
     git_sha = ParameterString("GitSha", default_value="unknown")
     # MLflow App ARN (= tracking URI). "none" turns tracking off; tracking
     # problems never fail the pipeline (see evaluate.py).
@@ -245,8 +255,13 @@ def build_pipeline(
             "--model-dir", f"{PROC}/model",
             "--test-dir", f"{PROC}/test",
             "--output-dir", f"{PROC}/evaluation",
-            # Gate threshold, so evaluate.py can record pass/fail in MLflow
+            # Gate thresholds, so evaluate.py records the same decisions the
+            # condition steps make (evaluation.json, MLflow, Fail messages)
             "--min-improvement", min_improvement.to_string(),
+            "--min-champion-improvement", min_champion_improvement.to_string(),
+            # Where to find the champion (latest Approved version), at run time
+            "--model-package-group", model_package_group,
+            "--region", region,
             # MLflow run: one per execution, named after the execution ID
             "--mlflow-tracking-arn", mlflow_arn,
             "--experiment-name", name,
@@ -297,38 +312,46 @@ def build_pipeline(
             # Trace a registered version back to its MLflow run ("none" if
             # tracking was off or MLflow was unreachable)
             "mlflow_run_id": report("mlflow.run_id"),
+            # Champion comparison (strings written by evaluate.py)
+            "champion_version": report("registry_metadata.champion_version"),
+            "champion_mae": report("registry_metadata.champion_mae"),
+            "challenger_mae": report("registry_metadata.challenger_mae"),
+            "champion_gate": report("registry_metadata.champion_gate"),
         },
         description="Zone-hour taxi demand, XGBoost count:poisson",
     )
     step_register = ModelStep(name="Register", step_args=register_args)
 
-    # ---- 5. Quality gate ----------------------------------------------------
-    # evaluate.py writes improvement = 1 - model_mae / baseline_mae, so
-    # "at least 5% lower MAE" is simply improvement >= 0.05. (Pipeline
-    # conditions can compare values but cannot do arithmetic.)
-    step_fail = FailStep(
-        name="QualityGateFailed",
-        error_message=Join(
-            on=" ",
-            values=[
-                "Model not registered: MAE",
-                report("regression_metrics.mae.value"),
-                "is not at least",
-                min_improvement,
-                "(fraction) below the same-hour-last-week baseline MAE",
-                report("baseline_metrics.mae.value"),
-            ],
-        ),
+    # ---- 5. Gates: baseline, then champion ----------------------------------
+    # evaluate.py writes improvement = 1 - challenger MAE / other MAE, so each
+    # gate is a single comparison (conditions can compare but not compute).
+    # The Fail messages are written by evaluate.py from the same numbers and
+    # thresholds, so they say which gate failed and by how much.
+    step_champion_failed = FailStep(name="ChampionGateFailed", error_message=report("champion_gate.message"))
+    step_champion_gate = ConditionStep(
+        name="ChampionGate",
+        conditions=[
+            ConditionOr(conditions=[
+                # No Approved version yet: the baseline gate alone decides
+                ConditionEquals(left=report("champion.version"), right=0),
+                ConditionGreaterThanOrEqualTo(
+                    left=report("champion_gate.improvement_mae"), right=min_champion_improvement
+                ),
+            ])
+        ],
+        if_steps=[step_register],
+        else_steps=[step_champion_failed],
     )
-    step_gate = ConditionStep(
-        name="QualityGate",
+    step_baseline_failed = FailStep(name="BaselineGateFailed", error_message=report("quality_gate.message"))
+    step_baseline_gate = ConditionStep(
+        name="BaselineGate",
         conditions=[
             ConditionGreaterThanOrEqualTo(
                 left=report("improvement.mae_vs_baseline"), right=min_improvement
             )
         ],
-        if_steps=[step_register],
-        else_steps=[step_fail],
+        if_steps=[step_champion_gate],
+        else_steps=[step_baseline_failed],
     )
 
     return Pipeline(
@@ -336,9 +359,9 @@ def build_pipeline(
         parameters=[
             data_bucket, train_month, test_month,
             processing_instance, training_instance,
-            num_round, max_depth, eta, min_improvement, git_sha, mlflow_arn,
+            num_round, max_depth, eta, min_improvement, min_champion_improvement, git_sha, mlflow_arn,
         ],
-        steps=[step_features, step_train, step_evaluate, step_gate],
+        steps=[step_features, step_train, step_evaluate, step_baseline_gate],
         sagemaker_session=session,
     )
 

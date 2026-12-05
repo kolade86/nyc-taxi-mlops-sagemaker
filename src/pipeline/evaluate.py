@@ -11,6 +11,16 @@ Output: --output-dir/evaluation.json, in the SageMaker model-metrics format
 Baseline: "same hour last week" (lag_168h). A model is only worth having if
 it beats this simple rule.
 
+Champion: the latest Approved version in the model package group, looked up
+here at run time (so it works for any execution, however it was started).
+Its model artifacts are scored on exactly the same test rows, in this same
+XGBoost image, with the same metric functions. Two gates, both recorded
+here and enforced by the pipeline's condition steps with the same numbers:
+
+    baseline gate  (1 - model MAE / baseline MAE) >= --min-improvement
+    champion gate  (1 - model MAE / champion MAE) >= --min-champion-improvement
+                   (skipped, and recorded as such, when nothing is Approved)
+
 MLflow: when --mlflow-tracking-arn is an MLflow App ARN, one run is logged
 per pipeline execution (run name = execution ID) with the hyperparameters,
 months, git SHA, all metrics, the gate threshold and outcome, and
@@ -161,8 +171,112 @@ def predict(booster, test: pd.DataFrame) -> np.ndarray:
 
 
 def gate_outcome(report: dict, min_improvement: float) -> dict:
+    """Baseline gate: the model's MAE at least min_improvement below the baseline's."""
     improvement_mae = report["improvement"]["mae_vs_baseline"]
-    return {"min_improvement": min_improvement, "passed": bool(improvement_mae >= min_improvement)}
+    passed = bool(improvement_mae >= min_improvement)
+    model_mae = report["regression_metrics"]["mae"]["value"]
+    baseline_mae = report["baseline_metrics"]["mae"]["value"]
+    if passed:
+        message = (f"Baseline gate passed: challenger MAE {model_mae:.4f} is {improvement_mae:.2%} below the "
+                   f"same-hour-last-week baseline MAE {baseline_mae:.4f} (at least {min_improvement:.2%} required).")
+    else:
+        message = (f"Baseline gate failed: challenger MAE {model_mae:.4f} is {improvement_mae:.2%} below the "
+                   f"same-hour-last-week baseline MAE {baseline_mae:.4f}; at least {min_improvement:.2%} required, "
+                   f"short by {min_improvement - improvement_mae:.2%}. Not registered.")
+    return {"min_improvement": min_improvement, "passed": passed, "message": message}
+
+
+# ---------------------------------------------------------------------------
+# Champion: the latest Approved version (looked up at run time)
+# ---------------------------------------------------------------------------
+
+NO_CHAMPION_VERSION = 0  # champion.version when nothing is Approved (the pipeline condition tests it)
+
+
+def find_champion(sm, group: str) -> dict | None:
+    """The latest (highest-numbered) Approved version in the group, or None.
+
+    Approval is what deploys a version (EventBridge -> deploy Lambda), so in
+    normal operation this is the version the endpoint serves, or is rolling
+    out. Looked up in the Registry, not on the endpoint, so it also works
+    when no endpoint exists (sandbox endpoints are deleted at session end).
+    """
+    approved = []
+    for page in sm.get_paginator("list_model_packages").paginate(
+            ModelPackageGroupName=group, ModelApprovalStatus="Approved"):
+        approved += page["ModelPackageSummaryList"]
+    if not approved:
+        return None
+    latest = max(approved, key=lambda p: int(p["ModelPackageVersion"]))
+    package = sm.describe_model_package(ModelPackageName=latest["ModelPackageArn"])
+    return {
+        "version": int(package["ModelPackageVersion"]),
+        "arn": package["ModelPackageArn"],
+        "model_data": package["InferenceSpecification"]["Containers"][0]["ModelDataUrl"],
+        "git_sha": package.get("CustomerMetadataProperties", {}).get("git_sha"),
+    }
+
+
+def download_model(s3, uri: str, model_dir: str) -> None:
+    """s3://bucket/key/model.tar.gz -> model_dir/model.tar.gz"""
+    bucket, _, key = uri[len("s3://"):].partition("/")
+    os.makedirs(model_dir, exist_ok=True)
+    s3.download_file(bucket, key, os.path.join(model_dir, "model.tar.gz"))
+
+
+def champion_section(champion: dict | None, champion_pred, y_true, group: str) -> dict:
+    if champion is None:
+        return {"version": NO_CHAMPION_VERSION, "status": f"none: no Approved version in {group}"}
+    return {**champion, "status": "found", "metrics": all_metrics(y_true, champion_pred)}
+
+
+def champion_gate(report: dict, min_champion_improvement: float) -> dict:
+    """Champion gate: the challenger's MAE compared with the champion's.
+
+    decision: win (lower MAE), tie (equal), loss (higher). It passes when
+    improvement_mae = 1 - challenger MAE / champion MAE >= the minimum; with
+    the default 0.0, wins and ties pass. Without a champion it does not
+    apply: only the baseline gate decides, and the record says so.
+    """
+    champion = report["champion"]
+    model_mae = report["regression_metrics"]["mae"]["value"]
+    if champion["version"] == NO_CHAMPION_VERSION:
+        return {
+            "applied": False, "passed": True, "min_improvement": min_champion_improvement,
+            # A number, so the pipeline condition can always read it; the
+            # condition skips the comparison when champion.version is 0
+            "improvement_mae": 0.0,
+            "decision": "no champion: baseline gate only",
+            "message": f"Champion gate not applied: {champion['status']}; the baseline gate alone decides.",
+        }
+    champion_mae = champion["metrics"]["mae"]
+    # Rounded to 12 decimals: removes float noise (1 - 5.05/5.0 is
+    # -0.010000000000000231) so a result exactly at the margin passes as the
+    # rule says. The pipeline condition reads this same rounded value.
+    improvement_mae = round(improvement(model_mae, champion_mae), 12)
+    decision = "win" if model_mae < champion_mae else "tie" if model_mae == champion_mae else "loss"
+    passed = bool(improvement_mae >= min_champion_improvement)
+    versus = (f"challenger MAE {model_mae:.4f} vs champion v{champion['version']} MAE {champion_mae:.4f}: "
+              + (f"{improvement_mae:.2%} better" if improvement_mae > 0 else
+                 f"{-improvement_mae:.2%} worse" if improvement_mae < 0 else "equal"))
+    if passed:
+        message = f"Champion gate passed ({decision}): {versus} (at least {min_champion_improvement:.2%} required)."
+    else:
+        message = (f"Champion gate failed ({decision}): {versus}; at least {min_champion_improvement:.2%} "
+                   f"improvement required, short by {min_champion_improvement - improvement_mae:.2%}. Not registered.")
+    return {"applied": True, "passed": passed, "min_improvement": min_champion_improvement,
+            "improvement_mae": improvement_mae, "decision": decision, "message": message}
+
+
+def registry_metadata(report: dict) -> dict:
+    """Strings for the registered package's CustomerMetadataProperties."""
+    champion, gate = report["champion"], report["champion_gate"]
+    return {
+        "champion_version": str(champion["version"]) if gate["applied"] else "none",
+        "champion_mae": f"{champion['metrics']['mae']:.4f}" if gate["applied"] else "none",
+        "challenger_mae": f"{report['regression_metrics']['mae']['value']:.4f}",
+        "champion_gate": gate["decision"],
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -185,6 +299,7 @@ def mlflow_params(args) -> dict:
             "test_month": args.test_month,
             "git_sha": args.git_sha,
             "gate_min_improvement": args.min_improvement,
+            "gate_min_champion_improvement": args.min_champion_improvement,
         }
     )
     return params
@@ -201,6 +316,15 @@ def mlflow_metrics(report: dict) -> dict:
     metrics["improvement_wape"] = report["improvement"]["wape_vs_baseline"]
     metrics["gate_min_improvement"] = report["quality_gate"]["min_improvement"]
     metrics["gate_passed"] = 1.0 if report["quality_gate"]["passed"] else 0.0
+    champion, gate = report.get("champion"), report.get("champion_gate")
+    if champion and gate:
+        if gate["applied"]:
+            for name, value in champion["metrics"].items():
+                metrics[f"champion_{name}"] = value
+            metrics["champion_version"] = champion["version"]
+            metrics["improvement_mae_vs_champion"] = gate["improvement_mae"]
+        metrics["champion_gate_min_improvement"] = gate["min_improvement"]
+        metrics["champion_gate_passed"] = 1.0 if gate["passed"] else 0.0
     return {k: float(v) for k, v in metrics.items() if v is not None}
 
 
@@ -224,13 +348,16 @@ def log_run(mlflow, *, tracking_uri, experiment, run_name, params, report, write
         path = write_report(report)  # evaluation.json, now including the run ID
         mlflow.log_params(params)
         mlflow.log_metrics(mlflow_metrics(report))
-        mlflow.set_tags(
-            {
-                "quality_gate": "passed" if report["quality_gate"]["passed"] else "failed",
-                "pipeline_execution_id": run_name,
-                "git_sha": params.get("git_sha", ""),
-            }
-        )
+        tags = {
+            "quality_gate": "passed" if report["quality_gate"]["passed"] else "failed",
+            "pipeline_execution_id": run_name,
+            "git_sha": params.get("git_sha", ""),
+        }
+        if "champion_gate" in report:
+            tags["champion_gate"] = report["champion_gate"]["decision"]
+            tags["champion_version"] = str(report["champion"]["version"])
+            tags["registered"] = "yes" if report["quality_gate"]["passed"] and report["champion_gate"]["passed"] else "no"
+        mlflow.set_tags(tags)
         mlflow.log_artifact(path)
     return run_id
 
@@ -300,6 +427,10 @@ def parse_args(argv=None):
     parser.add_argument("--test-dir", required=True)
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--min-improvement", type=float, default=0.05)
+    parser.add_argument("--min-champion-improvement", type=float, default=0.0)
+    parser.add_argument("--model-package-group", default="",
+                        help="group to find the champion in (latest Approved); empty = no champion lookup")
+    parser.add_argument("--region", default=None, help="AWS region for the champion lookup")
     parser.add_argument("--mlflow-tracking-arn", default=NO_RUN, help='MLflow App ARN, or "none"')
     parser.add_argument("--experiment-name", default="local")
     parser.add_argument("--run-name", default="local")
@@ -310,7 +441,14 @@ def parse_args(argv=None):
     return parser.parse_args(argv)
 
 
-def main(argv=None, mlflow_module=None) -> dict:
+def aws_clients(region: str | None):
+    import boto3  # in the XGBoost image; imported here so the metrics need no AWS
+
+    session = boto3.Session(region_name=region)
+    return session.client("sagemaker"), session.client("s3")
+
+
+def main(argv=None, mlflow_module=None, clients=None) -> dict:
     args = parse_args(argv)
 
     test = pd.read_csv(os.path.join(args.test_dir, "test.csv"))
@@ -318,6 +456,22 @@ def main(argv=None, mlflow_module=None) -> dict:
     y_true = test[LABEL].to_numpy()
     report = build_report(y_true, predict(booster, test), test[BASELINE_COLUMN].to_numpy())
     report["quality_gate"] = gate_outcome(report, args.min_improvement)
+
+    # Champion: found at run time; any error here fails the step rather than
+    # silently skipping the gate. Only "nothing Approved" falls back.
+    champion, champion_pred = None, None
+    if args.model_package_group:
+        sm, s3 = clients or aws_clients(args.region)
+        champion = find_champion(sm, args.model_package_group)
+        if champion:
+            champion_dir = tempfile.mkdtemp(prefix="champion-")
+            download_model(s3, champion["model_data"], champion_dir)
+            champion_pred = predict(load_booster(champion_dir), test)  # the same test rows
+    report["champion"] = champion_section(champion, champion_pred, y_true, args.model_package_group or "(no group)")
+    report["champion_gate"] = champion_gate(report, args.min_champion_improvement)
+    report["registry_metadata"] = registry_metadata(report)
+    print(report["quality_gate"]["message"])
+    print(report["champion_gate"]["message"])
     report["run"] = {"pipeline_execution_id": args.run_name, "git_sha": args.git_sha}
 
     os.makedirs(args.output_dir, exist_ok=True)

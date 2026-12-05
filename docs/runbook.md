@@ -113,12 +113,49 @@ Rough durations per step, from the sandbox runs:
 2. creates or updates the SageMaker pipeline (`src/pipeline/pipeline.py`);
 3. starts it with the current git commit as a parameter.
 
-`--dry-run` prints the definition without calling AWS.
+`--dry-run` prints the definition without calling AWS. `--param NAME=VALUE`
+overrides any pipeline parameter for one execution (e.g. `--param MaxDepth=3`).
+
+**The champion** is the latest (highest-numbered) Approved version in the
+model package group, looked up by the Evaluate step itself at run time, so
+it works however the execution was started. Approval is what deploys a
+version, so normally it is the version the endpoint serves (or is rolling
+out). It differs only if the endpoint was changed by hand, or a newer
+version was approved but its deployment failed (the deploy alarm emails
+you); the champion is the Registry's answer either way. With nothing
+Approved, the champion gate is skipped and the record says
+"no champion: baseline gate only".
+
+**Champion gate rule:** `1 - challenger MAE / champion MAE >=
+MinChampionImprovement` (default 0.0, so a win or a tie passes). A retrain on
+the same data and code reproduces the champion exactly (seeded XGBoost; every
+run so far gave MAE 4.6486), so it ties and is registered for a person to
+decide. Rejecting ties would make every unchanged retrain fail, and would
+block a model trained on fresher data that is merely as good on the test
+month. Use `--param MinChampionImprovement=0.01` to demand 1% better.
+
+**Champion-challenger demo** (champion: the latest Approved version; in a
+fresh session approve one first). Expected values measured locally in the
+same XGBoost image with v2 as champion (MAE 4.6486):
+
+| Run | Command | Expected |
+|---|---|---|
+| Weak challenger | `python scripts/run_pipeline.py --wait --param MaxDepth=3` | MAE 4.7758: baseline gate passes (7.02% better), **fails at `ChampionGateFailed`**: "challenger MAE 4.7758 vs champion v2 MAE 4.6486: 2.74% worse ... short by 2.74%" |
+| Weaker still | `python scripts/run_pipeline.py --wait --param MaxDepth=1` | MAE 4.9579: **fails at `BaselineGateFailed`**: "3.48% below the ... baseline MAE 5.1365; at least 5.00% required, short by 1.52%" |
+| Normal retrain | `python scripts/run_pipeline.py --wait` | MAE 4.6486, a **tie** with v2: both gates pass, a new version is registered (PendingManualApproval) with `champion_gate=tie` in its metadata |
+
+Each run takes about 10 minutes. `python scripts/approve_model.py` shows the
+champion comparison of a pending version before you approve (answer N to
+leave it pending).
 
 **What the outcome means:**
 - **Succeeded:** a new model version is waiting for approval.
-- **Failed at `QualityGateFailed`:** the model didn't beat the baseline by
-  `MinImprovement` (default 5%); the failure message shows both MAEs.
+- **Failed at `BaselineGateFailed`:** the model didn't beat the baseline by
+  `MinImprovement` (default 5%); the message gives both MAEs and the shortfall.
+- **Failed at `ChampionGateFailed`:** the model beat the baseline but is worse
+  than the champion by more than `MinChampionImprovement` allows (default 0:
+  no worse); the message gives both MAEs, the champion version and the
+  shortfall.
 
 Either way the run is recorded in MLflow.
 

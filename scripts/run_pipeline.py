@@ -222,6 +222,19 @@ def follow(sm, execution_arn: str, poll_seconds: int = 30) -> str:
         time.sleep(poll_seconds)
 
 
+def parse_params(items: list[str], known: set[str]) -> dict:
+    """["MaxDepth=3", ...] -> {"MaxDepth": "3"}; unknown names stop the run."""
+    out = {}
+    for item in items:
+        name, sep, value = item.partition("=")
+        if not sep or not name or not value:
+            sys.exit(f"--param {item!r}: expected NAME=VALUE")
+        if name not in known:
+            sys.exit(f"--param {name}: not a pipeline parameter (known: {', '.join(sorted(known))})")
+        out[name] = value
+    return out
+
+
 def github_summary(arn: str, args) -> str:
     """Markdown for the GitHub Actions job summary (run-pipeline.yml)."""
     execution_id = arn.rsplit("/", 1)[-1]
@@ -243,7 +256,8 @@ def github_summary(arn: str, args) -> str:
         "  --query 'PipelineExecutionSteps[].{step:StepName,status:StepStatus}' --output table",
         "```",
         "",
-        "If the quality gate passes, a new version waits for approval: `python scripts/approve_model.py`.",
+        "If both gates pass (baseline, then champion), a new version waits for approval: "
+        "`python scripts/approve_model.py`.",
         "",
     ])
 
@@ -267,6 +281,9 @@ def main(argv=None) -> int:
     parser.add_argument("--test-month", help="YYYY-MM (default: role test in config/data.yaml)")
     parser.add_argument("--git-sha", help="default: git rev-parse HEAD (+ -dirty)")
     parser.add_argument("--min-improvement", type=float, help="override MinImprovement (default 0.05)")
+    parser.add_argument("--param", action="append", default=[], metavar="NAME=VALUE",
+                        help="override any pipeline parameter for this execution, e.g. --param MaxDepth=3 "
+                             "or --param MinChampionImprovement=0.01 (repeatable)")
     parser.add_argument("--mlflow-arn", help="log to this MLflow App instead of the project's (explicit choice only)")
     parser.add_argument("--no-mlflow", action="store_true", help="run with MLflow tracking disabled")
     parser.add_argument("--wait", action="store_true", help="follow the execution until it finishes")
@@ -308,6 +325,10 @@ def main(argv=None) -> int:
     }
     if args.min_improvement is not None:
         parameters["MinImprovement"] = args.min_improvement
+    parameters.update(parse_params(args.param, {p.name for p in pipeline.parameters}))
+    for name, value in parameters.items():
+        if name not in ("DataBucket", "MlflowTrackingArn"):
+            print(f"  {name} = {value}")
 
     started = sm.start_pipeline_execution(
         PipelineName=args.pipeline_name,

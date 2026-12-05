@@ -58,6 +58,8 @@ def evidence(sm, s3, arn: str) -> dict:
             info["model_mae"] = round(report["regression_metrics"]["mae"]["value"], 4)
             info["baseline_mae"] = round(report["baseline_metrics"]["mae"]["value"], 4)
             info["improvement_mae"] = f"{report['improvement']['mae_vs_baseline']:.1%}"
+            if "champion_gate" in report:  # champion-challenger evaluations
+                info["vs_champion"] = report["champion_gate"]["message"]
             info["evaluation"] = uri
         except Exception as exc:  # evidence is helpful, not required
             info["evaluation"] = f"{uri} (could not read: {exc})"
