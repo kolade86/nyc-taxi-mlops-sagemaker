@@ -541,6 +541,103 @@ resource "aws_iam_role_policy" "drift_scheduler" {
 }
 
 # =============================================================================
+# Drift baseline Lambda
+# =============================================================================
+# Runs when the endpoint reaches InService: traces the served model to the
+# pipeline run that trained it and builds that version's baseline
+# (src/monitoring/baseline_lambda.py). Read-only on SageMaker; reads only
+# training features; writes only baseline files.
+
+data "aws_iam_policy_document" "baseline_lambda_assume" {
+  statement {
+    actions = ["sts:AssumeRole"]
+
+    principals {
+      type        = "Service"
+      identifiers = ["lambda.amazonaws.com"]
+    }
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:SourceAccount"
+      values   = [var.account_id]
+    }
+  }
+}
+
+resource "aws_iam_role" "baseline_lambda" {
+  name               = "${local.name_prefix}-drift-baseline-lambda"
+  description        = "Builds the drift baseline for the version ${var.endpoint_name} serves"
+  assume_role_policy = data.aws_iam_policy_document.baseline_lambda_assume.json
+}
+
+data "aws_iam_policy_document" "baseline_lambda" {
+  # Which version is served, traced link by link, all read-only:
+  #   endpoint -> its config -> model <endpoint>-v<N> -> model package (must be
+  #   version N of our group; its ModelDataUrl names the pipeline run)
+  statement {
+    sid     = "TraceDeployedVersion"
+    actions = ["sagemaker:DescribeEndpoint", "sagemaker:DescribeEndpointConfig", "sagemaker:DescribeModel", "sagemaker:DescribeModelPackage"]
+    resources = [
+      "${local.sagemaker_arn_prefix}:endpoint/${var.endpoint_name}",
+      "${local.sagemaker_arn_prefix}:endpoint-config/${var.endpoint_name}-*",
+      "${local.sagemaker_arn_prefix}:model/${var.endpoint_name}-*",
+      "${local.sagemaker_arn_prefix}:model-package/${var.model_package_group_name}/*",
+    ]
+  }
+
+  # The training and validation feature files of this pipeline's runs, and
+  # nothing else in the bucket (not models, evaluations or captured
+  # requests). IAM can't know which run is deployed, so the policy allows the
+  # feature files of any execution of this pipeline; the code picks the run
+  # from the deployed version's model package and reads only that one.
+  statement {
+    sid     = "ReadTrainingFeatures"
+    actions = ["s3:GetObject"]
+    resources = [
+      "${var.artifacts_bucket_arn}/pipeline/${var.pipeline_name}/*/features/train/train.csv",
+      "${var.artifacts_bucket_arn}/pipeline/${var.pipeline_name}/*/features/validation/validation.csv",
+    ]
+  }
+
+  # "Does this version have a baseline already?" is a listing of its key
+  # (idempotency). Only the baseline folder can be listed.
+  statement {
+    sid       = "ListBaselines"
+    actions   = ["s3:ListBucket"]
+    resources = [var.artifacts_bucket_arn]
+
+    condition {
+      test     = "StringLike"
+      variable = "s3:prefix"
+      values   = ["monitoring/baseline/*"]
+    }
+  }
+
+  # Write monitoring/baseline/v<N>/baseline.json; the only writable key
+  # pattern. (Written with If-None-Match, so it never replaces an existing
+  # baseline; s3:PutObject covers conditional writes.)
+  statement {
+    sid       = "WriteBaseline"
+    actions   = ["s3:PutObject"]
+    resources = ["${var.artifacts_bucket_arn}/monitoring/baseline/v*/baseline.json"]
+  }
+
+  # Its own logs (group created by Terraform, so no logs:CreateLogGroup)
+  statement {
+    sid       = "OwnLogs"
+    actions   = ["logs:CreateLogStream", "logs:PutLogEvents"]
+    resources = ["arn:aws:logs:${var.aws_region}:${var.account_id}:log-group:/aws/lambda/${var.baseline_function_name}:*"]
+  }
+}
+
+resource "aws_iam_role_policy" "baseline_lambda" {
+  name   = "build-drift-baseline"
+  role   = aws_iam_role.baseline_lambda.id
+  policy = data.aws_iam_policy_document.baseline_lambda.json
+}
+
+# =============================================================================
 # Glue job role
 # =============================================================================
 

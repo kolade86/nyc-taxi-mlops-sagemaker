@@ -78,6 +78,16 @@ output "drift_function_name" {
   value       = module.monitoring.function_name
 }
 
+output "drift_baseline_function_name" {
+  description = "Lambda that builds the deployed version's drift baseline when the endpoint reaches InService"
+  value       = module.monitoring.baseline_function_name
+}
+
+output "drift_baseline_alarm_name" {
+  description = "CloudWatch alarm on drift-baseline Lambda errors (email via the alerts topic)"
+  value       = module.monitoring.baseline_alarm_name
+}
+
 output "drift_alarm_name" {
   description = "CloudWatch alarm on MaxFeatureDrift (email via the alerts topic)"
   value       = module.monitoring.alarm_name

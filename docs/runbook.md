@@ -75,9 +75,12 @@ python scripts/watch_endpoint.py --version <N printed by approve_model.py>
 python scripts/invoke_endpoint.py --rows 10
 python scripts/invoke_endpoint.py --zone 161 --start "2026-09-15 07:00" --rows 6   # Midtown rush hour
 
-# 13. Drift baseline for the deployed version (rerun after each approval), then
-#     the drift demo below
-python scripts/setup_drift_baseline.py
+# 13. Nothing to run: the drift baseline for the deployed version is built
+#     automatically when the endpoint reaches InService (see Deployment).
+#     Check it's there, then run the drift demo below:
+aws s3 ls "s3://$(terraform -chdir=terraform/environments/dev output -raw artifacts_bucket_name)/monitoring/baseline/" --recursive
+#     Manual fallback if it's missing (the baseline alarm emails you):
+#     python scripts/setup_drift_baseline.py
 
 # Before the session ends (optional; the sandbox is wiped anyway): delete the
 # endpoint, its configs and models (Terraform doesn't own them)
@@ -94,7 +97,7 @@ Rough durations per step, from the sandbox runs:
 | 7. Glue job | 2–3 min of run time (139 s measured), plus start-up |
 | 9. Pipeline | about 10 min (10 min 9 s and 10 min 21 s measured) |
 | 11. First deployment to InService | about 4 min (measured: 3 min 32 s in run 2, from Creating to InService; see docs/results/2026-11-29-run2/deploy-watch.txt) |
-| 13. Drift baseline | under a minute |
+| 13. Drift baseline (automatic, after InService) | under a minute |
 | Drift demo (below) | about 25 min |
 
 ## Pipeline and MLflow
@@ -160,9 +163,33 @@ python scripts/run_pipeline.py --wait --mlflow-arn <ARN>                  # or a
 - **Cleanup:** the endpoint, configs and models aren't Terraform's.
   `delete_endpoint.py` removes them, matching only this project's names.
 
+**The drift baseline follows the deployed version.** When the endpoint
+reaches InService (after a create, an update or a rollback), an EventBridge
+rule invokes the Lambda `<project>-dev-drift-baseline`, which:
+1. re-reads the endpoint, and stops if it isn't InService any more;
+2. traces the served model to its package and pipeline run (model
+   `<endpoint>-vN` must point to version N of our group, trained under
+   `s3://<artifacts>/pipeline/`); any mismatch is an error, never a guess;
+3. does nothing if `monitoring/baseline/vN/baseline.json` exists; otherwise
+   builds it from that run's training + validation features.
+
+- **Logs:** one JSON line per decision in
+  `/aws/lambda/<project>-dev-drift-baseline`.
+- **Failures alert:** a failed build is retried twice, and the alarm
+  `<project>-dev-drift-baseline-errors` emails the alerts topic. Until a
+  baseline exists, the hourly drift check skips with "no baseline for
+  version N".
+- **Manual fallback:** `python scripts/setup_drift_baseline.py` (same code;
+  `--force` rebuilds an existing baseline).
+
+```bash
+# What the baseline Lambda decided
+aws logs tail "/aws/lambda/$(terraform -chdir=terraform/environments/dev output -raw drift_baseline_function_name)" --since 1h --format short
+```
+
 ## Drift demo
 
-Run this with the endpoint InService and the baseline built (step 13). It
+Run this with the endpoint InService and its baseline built (automatic; step 13). It
 takes about 25 minutes:
 
 | Step | Command | Takes |
