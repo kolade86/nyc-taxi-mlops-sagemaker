@@ -1,0 +1,16 @@
+== arn:aws:sagemaker:us-east-1:851725173086:pipeline/nyc-taxi-mlops-dev-zone-demand/execution/n92n71acyxbr
+-------------------------------------
+|    ListPipelineExecutionSteps     |
++--------+-------------+------------+
+| reason |   status    |   step     |
++--------+-------------+------------+
+|  None  |  Executing  |  Features  |
++--------+-------------+------------+
+== arn:aws:sagemaker:us-east-1:851725173086:pipeline/nyc-taxi-mlops-dev-zone-demand/execution/nozwdutnz9tn
+-------------------------------------
+|    ListPipelineExecutionSteps     |
++--------+-------------+------------+
+| reason |   status    |   step     |
++--------+-------------+------------+
+|  None  |  Executing  |  Features  |
++--------+-------------+------------+
