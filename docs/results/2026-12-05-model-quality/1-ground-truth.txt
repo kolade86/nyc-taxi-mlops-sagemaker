@@ -1,0 +1,2 @@
+2026-09: 260 zones x 720 hours, 3,712,527 trips, 0.43 MB -> s3://nyc-taxi-mlops-dev-851725173086-artifacts/monitoring/ground_truth/2026-09.json
+2026-01: 260 zones x 744 hours, 3,557,642 trips, 0.44 MB -> s3://nyc-taxi-mlops-dev-851725173086-artifacts/monitoring/ground_truth/2026-01.json
