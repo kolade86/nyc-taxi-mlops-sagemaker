@@ -1,10 +1,12 @@
 name: Run Pipeline
 
-# Continuous training: every change to the pipeline code, the data config or
-# the launcher on main upserts the SageMaker pipeline and starts an execution.
-# The pipeline trains, evaluates against the baseline and, if the quality gate
-# passes, registers the model as PendingManualApproval. Nothing is deployed
-# until a person approves the version (scripts/approve_model.py).
+# Retraining on code changes: every change to the pipeline code, the data
+# config or the launcher on main upserts the SageMaker pipeline and starts an
+# execution (new data starts one by itself: the continuous-training flow,
+# terraform/modules/ct). The pipeline trains, evaluates against the baseline
+# and the champion and, if both gates pass, registers the model as
+# PendingManualApproval. Nothing is deployed until a person approves the
+# version (scripts/approve_model.py).
 on:
   push:
     branches: [main]
@@ -27,7 +29,9 @@ permissions:
   contents: read
   id-token: write   # GitHub OIDC -> AWS
 
-# One start at a time; a newer push doesn't cancel a start in progress
+# One job at a time; a newer push doesn't cancel a start in progress. The
+# job only starts the pipeline and returns, so this alone doesn't stop two
+# executions: run_pipeline.py refuses to start while one is still running.
 concurrency:
   group: run-pipeline
   cancel-in-progress: false

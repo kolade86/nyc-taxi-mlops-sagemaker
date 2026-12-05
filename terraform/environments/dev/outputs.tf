@@ -98,6 +98,16 @@ output "quality_alarm_name" {
   value       = module.monitoring.quality_alarm_name
 }
 
+output "ct_state_machine_arn" {
+  description = "Continuous-training flow (one execution per released month, named month-YYYY-MM)"
+  value       = module.ct.state_machine_arn
+}
+
+output "ct_router_function_name" {
+  description = "Continuous-training router Lambda (logs every decision about an uploaded month)"
+  value       = module.ct.router_function_name
+}
+
 output "drift_alarm_name" {
   description = "CloudWatch alarm on MaxFeatureDrift (email via the alerts topic)"
   value       = module.monitoring.alarm_name

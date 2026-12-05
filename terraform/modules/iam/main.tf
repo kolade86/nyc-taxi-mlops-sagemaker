@@ -800,6 +800,145 @@ resource "aws_iam_role_policy" "quality_scheduler" {
 }
 
 # =============================================================================
+# Continuous training: router Lambda role and Step Functions flow role
+# =============================================================================
+# A month uploaded to raw/yellow/ -> router (checks it, starts one flow per
+# month) -> flow (Glue for the months, then StartPipelineExecution). Neither
+# can approve a model or touch the endpoint.
+
+locals {
+  ct_state_machine_arn = "arn:aws:states:${var.aws_region}:${var.account_id}:stateMachine:${var.ct_state_machine_name}"
+  ct_execution_arns    = "arn:aws:states:${var.aws_region}:${var.account_id}:execution:${var.ct_state_machine_name}:*"
+}
+
+data "aws_iam_policy_document" "ct_router_assume" {
+  statement {
+    actions = ["sts:AssumeRole"]
+
+    principals {
+      type        = "Service"
+      identifiers = ["lambda.amazonaws.com"]
+    }
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:SourceAccount"
+      values   = [var.account_id]
+    }
+  }
+}
+
+resource "aws_iam_role" "ct_router" {
+  name               = "${local.name_prefix}-ct-router"
+  description        = "Continuous training: route new raw/yellow/ months to the flow"
+  assume_role_policy = data.aws_iam_policy_document.ct_router_assume.json
+}
+
+data "aws_iam_policy_document" "ct_router" {
+  # "Are the months this run needs in raw/ yet?" is a HEAD per month file.
+  # HeadObject is authorized as GetObject; ListBucket on raw/yellow/ makes a
+  # missing file a 404 rather than a 403. Nothing outside raw/yellow/.
+  statement {
+    sid       = "CheckRawMonths"
+    actions   = ["s3:GetObject"]
+    resources = ["${var.data_bucket_arn}/raw/yellow/*"]
+  }
+
+  statement {
+    sid       = "ListRawMonths"
+    actions   = ["s3:ListBucket"]
+    resources = [var.data_bucket_arn]
+
+    condition {
+      test     = "StringLike"
+      variable = "s3:prefix"
+      values   = ["raw/yellow/*"]
+    }
+  }
+
+  # Start this flow, named after the month; DescribeExecution tells a
+  # duplicate event (the month already has a flow) from a new one
+  statement {
+    sid       = "StartFlow"
+    actions   = ["states:StartExecution"]
+    resources = [local.ct_state_machine_arn]
+  }
+
+  statement {
+    sid       = "SeeExistingFlows"
+    actions   = ["states:DescribeExecution"]
+    resources = [local.ct_execution_arns]
+  }
+
+  # Its own logs (group created by Terraform)
+  statement {
+    sid       = "OwnLogs"
+    actions   = ["logs:CreateLogStream", "logs:PutLogEvents"]
+    resources = ["arn:aws:logs:${var.aws_region}:${var.account_id}:log-group:/aws/lambda/${var.ct_router_function_name}:*"]
+  }
+}
+
+resource "aws_iam_role_policy" "ct_router" {
+  name   = "route-new-months"
+  role   = aws_iam_role.ct_router.id
+  policy = data.aws_iam_policy_document.ct_router.json
+}
+
+data "aws_iam_policy_document" "ct_flow_assume" {
+  statement {
+    actions = ["sts:AssumeRole"]
+
+    principals {
+      type        = "Service"
+      identifiers = ["states.amazonaws.com"]
+    }
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:SourceAccount"
+      values   = [var.account_id]
+    }
+  }
+}
+
+resource "aws_iam_role" "ct_flow" {
+  name               = "${local.name_prefix}-ct-flow"
+  description        = "Continuous training flow: run the Glue job, start and watch the pipeline"
+  assume_role_policy = data.aws_iam_policy_document.ct_flow_assume.json
+}
+
+data "aws_iam_policy_document" "ct_flow" {
+  # glue:startJobRun.sync: start the job, poll its run, stop it if the
+  # execution is stopped. The zone_hourly job only.
+  statement {
+    sid       = "RunGlueJob"
+    actions   = ["glue:StartJobRun", "glue:GetJobRun", "glue:GetJobRuns", "glue:BatchStopJobRun"]
+    resources = ["arn:aws:glue:${var.aws_region}:${var.account_id}:job/${var.glue_job_name}"]
+  }
+
+  # Start the project's pipeline (as the role it was upserted with; starting
+  # passes no role) once no other execution is running, then read that
+  # execution's status and steps
+  statement {
+    sid       = "StartPipeline"
+    actions   = ["sagemaker:StartPipelineExecution", "sagemaker:ListPipelineExecutions"]
+    resources = ["${local.sagemaker_arn_prefix}:pipeline/${var.pipeline_name}"]
+  }
+
+  statement {
+    sid       = "WatchPipelineExecution"
+    actions   = ["sagemaker:DescribePipelineExecution", "sagemaker:ListPipelineExecutionSteps"]
+    resources = ["${local.sagemaker_arn_prefix}:pipeline/${var.pipeline_name}/execution/*"]
+  }
+}
+
+resource "aws_iam_role_policy" "ct_flow" {
+  name   = "process-and-train"
+  role   = aws_iam_role.ct_flow.id
+  policy = data.aws_iam_policy_document.ct_flow.json
+}
+
+# =============================================================================
 # Glue job role
 # =============================================================================
 
@@ -1118,6 +1257,14 @@ data "aws_iam_policy_document" "github_actions" {
 
   # ---- stage 6b: drift monitor schedule (the Lambda, roles, log group and
   # alarm are covered by the statements above) ----------------------------
+  # Continuous-training flow (its Lambda, roles, rule, log group and alarms
+  # are covered by the statements above)
+  statement {
+    sid       = "DescribeCtFlow"
+    actions   = ["states:DescribeStateMachine", "states:ListTagsForResource"]
+    resources = ["arn:aws:states:${var.aws_region}:${var.account_id}:stateMachine:${var.project_name}-*"]
+  }
+
   statement {
     sid       = "DescribeDriftSchedule"
     actions   = ["scheduler:GetSchedule", "scheduler:ListTagsForResource"]
@@ -1184,7 +1331,8 @@ data "aws_iam_policy_document" "github_pipeline" {
   }
 
   # Create or update (upsert) and start this one pipeline. Executions are
-  # authorized on the pipeline's ARN.
+  # authorized on the pipeline's ARN. ListPipelineExecutions: run_pipeline.py
+  # refuses to start while an execution is still running.
   statement {
     sid = "UpsertAndStartPipeline"
     actions = [
@@ -1192,6 +1340,7 @@ data "aws_iam_policy_document" "github_pipeline" {
       "sagemaker:CreatePipeline",
       "sagemaker:UpdatePipeline",
       "sagemaker:StartPipelineExecution",
+      "sagemaker:ListPipelineExecutions",
       "sagemaker:AddTags",
       "sagemaker:ListTags",
     ]
@@ -1321,7 +1470,8 @@ data "aws_iam_policy_document" "github_apply" {
     resources = [aws_iam_openid_connect_provider.github.arn]
   }
 
-  # Lambdas, Glue, SageMaker (MLflow App) and Scheduler run as project roles;
+  # Lambdas, Glue, SageMaker (MLflow App), Scheduler and Step Functions run
+  # as project roles;
   # attaching a role to them counts as passing it
   statement {
     sid       = "PassProjectRolesToServices"
@@ -1331,7 +1481,7 @@ data "aws_iam_policy_document" "github_apply" {
     condition {
       test     = "StringEquals"
       variable = "iam:PassedToService"
-      values   = ["lambda.amazonaws.com", "glue.amazonaws.com", "sagemaker.amazonaws.com", "scheduler.amazonaws.com"]
+      values   = ["lambda.amazonaws.com", "glue.amazonaws.com", "sagemaker.amazonaws.com", "scheduler.amazonaws.com", "states.amazonaws.com"]
     }
   }
 
@@ -1376,6 +1526,16 @@ data "aws_iam_policy_document" "github_apply" {
       variable = "aws:ResourceTag/Project"
       values   = [var.project_name]
     }
+  }
+
+  statement {
+    sid = "ManageCtFlow"
+    actions = [
+      "states:CreateStateMachine", "states:UpdateStateMachine", "states:DeleteStateMachine",
+      "states:DescribeStateMachine", "states:ListStateMachineVersions", "states:TagResource",
+      "states:UntagResource", "states:ListTagsForResource", "states:ValidateStateMachineDefinition",
+    ]
+    resources = ["arn:aws:states:${var.aws_region}:${var.account_id}:stateMachine:${var.project_name}-*"]
   }
 
   statement {

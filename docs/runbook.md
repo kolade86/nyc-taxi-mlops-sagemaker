@@ -8,11 +8,12 @@ Contents:
 1. Per-session start-up
 2. Pipeline and MLflow
 3. Deployment
-4. Drift demo
-5. Model-quality demo
-6. CI/CD setup
-7. SageMaker Studio (viewing only)
-8. Known issues
+4. Continuous training (and its demo)
+5. Drift demo
+6. Model-quality demo
+7. CI/CD setup
+8. SageMaker Studio (viewing only)
+9. Known issues
 
 Each sandbox lasts at most 8 hours and is a new AWS account. Nothing
 account-specific is hardcoded: Terraform looks up the account ID with
@@ -44,29 +45,35 @@ python -m venv .venv
 source .venv/Scripts/activate        # Git Bash; .venv/bin/activate elsewhere
 pip install -r requirements-dev.txt
 
-# 6. Download (only if not already in data/), verify against the manifest,
-#    upload to raw/. --dry-run shows the plan without touching AWS.
-python scripts/ingest_data.py
+# 6. Create the pipeline (upload the step code, upsert the definition, no
+#    execution): continuous training starts this definition when data lands
+python scripts/run_pipeline.py --no-start
 
-# 7. Run the Glue job (a few minutes) and wait for SUCCEEDED
-JOB=$(terraform -chdir=terraform/environments/dev output -raw glue_zone_hourly_job_name)
-RUN_ID=$(aws glue start-job-run --job-name "$JOB" --query JobRunId --output text)
-aws glue get-job-run --job-name "$JOB" --run-id "$RUN_ID" \
-  --query 'JobRun.{state:JobRunState,seconds:ExecutionTime,error:ErrorMessage}' \
-  --output table
-#    Repeat until SUCCEEDED. Per-filter row counts are in the run's output log.
-#    Reprocess specific months only:
-#    aws glue start-job-run --job-name "$JOB" --arguments '{"--months":"2026-01"}'
+# 7. Download (only if not already in data/), verify against the manifest,
+#    upload to raw/. Each month uploaded starts the continuous-training flow
+#    (see "Continuous training"), so Glue and the pipeline run by themselves:
+#      month-2026-07, month-2026-01  processed only
+#      month-2026-08                 train 07, test 08: rejected by the
+#                                    baseline gate (0.62% better, 5% needed)
+#      month-2026-09                 train 08, test 09: registered (MAE 4.6486)
+#    --hold-back 2026-07 skips the July-trained run (and saves ~15 min).
+python scripts/ingest_data.py
+SFN=$(terraform -chdir=terraform/environments/dev output -raw ct_state_machine_arn)
+aws stepfunctions list-executions --state-machine-arn "$SFN" \
+  --query 'executions[].{name:name,status:status,started:startDate}' --output table
+#    Repeat until all are SUCCEEDED (Glue runs one at a time, pipelines one
+#    at a time: about 35 min). Reprocess a month by hand if ever needed:
+#    aws glue start-job-run --job-name "$(terraform -chdir=terraform/environments/dev output -raw glue_zone_hourly_job_name)" --arguments '{"--months":"2026-01"}'
 
 # 8. Check the processed data, then build the model-quality ground truth
-#    (actual trips per zone-hour for 2026-09 and 2026-01, from the processed
-#    data, to s3://<artifacts>/monitoring/ground_truth/; a few seconds)
+#    (actual trips per zone-hour for every month, from the processed data,
+#    to s3://<artifacts>/monitoring/ground_truth/; a few seconds)
 python scripts/check_processed.py
 python scripts/build_ground_truth.py
 
-# 9. Run the pipeline (about 10 minutes) and follow each step. Or trigger
-#    "Run Pipeline" in GitHub Actions (see CI/CD setup).
-python scripts/run_pipeline.py --wait
+# 9. Nothing to run: month-2026-09 above ran the pipeline. To run it by
+#    hand (about 10 minutes; months by the rule, --test-month to choose):
+#    python scripts/run_pipeline.py --wait
 
 # 10. Review and approve the newest pending version (the human gate);
 #     approval triggers deployment
@@ -97,9 +104,8 @@ Rough durations per step, from the sandbox runs:
 |---|---|
 | 2. Bootstrap the state bucket | under a minute |
 | 3. `terraform apply` (includes the MLflow App) | about 5 min |
-| 6. Ingest (download about 190 MB once, verify, upload) | a few minutes |
-| 7. Glue job | 2–3 min of run time (139 s measured), plus start-up |
-| 9. Pipeline | about 10 min (10 min 9 s and 10 min 21 s measured) |
+| 7. Ingest (download about 250 MB once, verify, upload) | a few minutes |
+| 7. Continuous training after ingest (4 Glue runs, 2 pipeline runs, one at a time) | about 35 min; Glue 2–3 min of run time each (139 s measured), pipeline about 10 min (10 min 9 s and 10 min 21 s measured) |
 | 11. First deployment to InService | about 4 min (measured: 3 min 32 s in run 2, from Creating to InService; see docs/results/2026-11-29-run2/deploy-watch.txt) |
 | 13. Drift baseline (automatic, after InService) | under a minute |
 | 8. Ground truth | under a minute |
@@ -229,6 +235,68 @@ rule invokes the Lambda `<project>-dev-drift-baseline`, which:
 # What the baseline Lambda decided
 aws logs tail "/aws/lambda/$(terraform -chdir=terraform/environments/dev output -raw drift_baseline_function_name)" --since 1h --format short
 ```
+
+## Continuous training
+
+**The flow.** An upload to `s3://<data>/raw/yellow/` sends an Object Created
+event to EventBridge; the rule invokes the router Lambda
+`<project>-dev-ct-router`, which:
+1. accepts only a month in `config/data-manifest.json`, at its pinned key and
+   size (anything else is logged and ignored);
+2. applies the month rule from `config/data.yaml` (`src/ct/months.py`, the
+   same code `run_pipeline.py` uses): test on this month, train on the month
+   before; drift months and months whose train month isn't listed, or isn't
+   in `raw/` yet, are processed without a pipeline run;
+3. starts the Step Functions flow `<project>-dev-ct-flow` with the execution
+   name `month-YYYY-MM`. A month that already has a flow is a duplicate and
+   starts nothing (StartExecution also refuses a second execution with the
+   same name, so two events at once can't either).
+
+The flow runs the Glue job for the month and its train month (queued if Glue
+is busy), waits while any other execution of the pipeline runs, starts the
+pipeline with `TrainMonth`/`TestMonth`, and polls it. It ends:
+- **Succeeded, "candidate registered"**: both gates passed; the version is
+  PendingManualApproval and waits for `approve_model.py`.
+- **Succeeded, "not registered: a gate rejected the challenger"**: the output
+  lists the failed gate and its message. A gate saying no is a normal outcome.
+- **Failed** (Glue failed, the pipeline couldn't be started, or it failed
+  outside the gates): the alarm `<project>-dev-ct-flow-failed` emails the
+  alerts topic. A failing router alarms too.
+
+It never approves or deploys anything. Every router decision is a JSON log
+line in `/aws/lambda/<project>-dev-ct-router`.
+
+**A new real month** (e.g. 2026-10, once TLC publishes it): add it to
+`config/data.yaml`, pin it with `python scripts/ingest_data.py --write-manifest`,
+merge that through a pull request and `terraform apply` (the router gets the
+new list), then `python scripts/release_month.py 2026-10`.
+
+**A month that must run again** (its execution name is taken):
+`aws stepfunctions start-execution --state-machine-arn "$SFN" --name month-2026-09-rerun1 --input '<the original execution's input>'`.
+
+### Continuous-training demo (from an empty sandbox)
+
+What it proves: data arriving starts training by itself, with the default
+gates, and nothing is approved or deployed without a person.
+(Champion-challenger was proven separately with the `MaxDepth` runs; see
+"Champion-challenger demo" above.)
+
+2026-10 isn't published yet (TLC answered 403 on 2026-12-05), so 2026-09 is
+held back at ingest and "released" afterwards. Expected values were measured
+locally in the same XGBoost image, on Glue output reproduced locally
+(identical to the AWS runs' features).
+
+| Step | Command | Expect |
+|---|---|---|
+| 1. Start-up | steps 1–6 above | pipeline created, no versions |
+| 2. Ingest everything except the month to release | `python scripts/ingest_data.py --hold-back 2026-09` | flows `month-2026-07` and `month-2026-01`: processed only. `month-2026-08` trains by itself (train 07, test 08) and ends "not registered": **BaselineGateFailed**, MAE 3.7732 vs baseline 3.7969, 0.62% better, 5% needed. Still no versions |
+| 3. Release the new month | `python scripts/release_month.py 2026-09` | flow `month-2026-09`: Glue (08, 09), pipeline train 08 / test 09. MAE **4.6486**, 9.50% better than the baseline (5.1365); no Approved version, so `champion_gate` is "no champion: baseline gate only". The flow ends "candidate registered": **v1, PendingManualApproval** (about 15 min) |
+| 4. Approve the first champion | `python scripts/approve_model.py` (y), then `python scripts/watch_endpoint.py --version 1` | the only step a person takes; v1 deploys and is the champion from now on |
+| 5. The same month again | `python scripts/release_month.py 2026-09 --force` | router log: "ignored: this month already has a flow (duplicate event)"; no new execution, no second pipeline run |
+| 6. Evidence | `aws stepfunctions list-executions --state-machine-arn "$SFN"`; the `month-2026-09` execution graph in the Step Functions console; `aws logs tail /aws/lambda/<project>-dev-ct-router --since 2h` | |
+
+v1 is the same model every earlier run produced (train 2026-08, test 2026-09,
+MAE 4.6486), so the drift and model-quality demos apply unchanged.
 
 ## Drift demo
 

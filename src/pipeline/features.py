@@ -57,6 +57,11 @@ def parse_month(value: str) -> tuple[int, int]:
     return int(year), int(month)
 
 
+def parse_months(value: str) -> list[tuple[int, int]]:
+    """'2026-07,2026-08' -> [(2026, 7), (2026, 8)] (the train window; one month is the usual case)"""
+    return [parse_month(v.strip()) for v in value.split(",") if v.strip()]
+
+
 def month_hours(year: int, month: int) -> pd.DatetimeIndex:
     """Every hour of the month, e.g. 744 timestamps for August."""
     start = pd.Timestamp(year=year, month=month, day=1)
@@ -156,17 +161,22 @@ def drop_incomplete(df: pd.DataFrame) -> pd.DataFrame:
 # ---------------------------------------------------------------------------
 
 
-def split(df: pd.DataFrame, train_month: tuple[int, int], test_month: tuple[int, int]):
+def split(df: pd.DataFrame, train_months, test_month: tuple[int, int]):
     """Split by calendar month, then carve validation off the end of train.
 
+    train_months: one (year, month) or a list of them (the train window).
     Done AFTER add_features, so the first test hours get their lags from the
-    end of the train month, exactly as they would in production.
+    end of the train window, exactly as they would in production.
     """
+    if isinstance(train_months, tuple):
+        train_months = [train_months]
     hours = df["pickup_hour"]
-    in_train = (hours.dt.year == train_month[0]) & (hours.dt.month == train_month[1])
+    in_train = pd.Series(False, index=df.index)
+    for year, month in train_months:
+        in_train |= (hours.dt.year == year) & (hours.dt.month == month)
     in_test = (hours.dt.year == test_month[0]) & (hours.dt.month == test_month[1])
 
-    train_end = month_hours(*train_month)[-1] + pd.Timedelta(hours=1)
+    train_end = month_hours(*max(train_months))[-1] + pd.Timedelta(hours=1)
     validation_start = train_end - pd.Timedelta(days=VALIDATION_DAYS)
     in_validation = in_train & (hours >= validation_start)
 
@@ -194,20 +204,27 @@ def write_with_header(df: pd.DataFrame, path: str) -> None:
 
 
 def build(input_dir: str, train_month: str, test_month: str):
-    """Load, complete, featurise, drop incomplete rows, split."""
-    train_ym, test_ym = parse_month(train_month), parse_month(test_month)
-    if train_ym == test_ym:
+    """Load, complete, featurise, drop incomplete rows, split.
+
+    train_month: "YYYY-MM", or a comma-separated train window
+    ("2026-07,2026-08"; config/data.yaml training.train_months)."""
+    train_yms, test_ym = parse_months(train_month), parse_month(test_month)
+    if not train_yms:
+        raise ValueError("no train month")
+    if test_ym in train_yms:
         raise ValueError("train and test month must differ")
-    months = {ym: load_month(input_dir, *ym) for ym in sorted({train_ym, test_ym})}
+    if max(train_yms) >= test_ym:
+        raise ValueError("train months must come before the test month")
+    months = {ym: load_month(input_dir, *ym) for ym in sorted(set(train_yms) | {test_ym})}
     features = drop_incomplete(add_features(complete_grid(months)))
-    return split(features, train_ym, test_ym)
+    return split(features, train_yms, test_ym)
 
 
 def main(argv=None) -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--input-dir", required=True)
     parser.add_argument("--output-dir", required=True)
-    parser.add_argument("--train-month", required=True, help="YYYY-MM")
+    parser.add_argument("--train-month", required=True, help="YYYY-MM, or a comma-separated train window")
     parser.add_argument("--test-month", required=True, help="YYYY-MM")
     args = parser.parse_args(argv)
 

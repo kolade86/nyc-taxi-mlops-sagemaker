@@ -1,0 +1,249 @@
+{
+  "Comment": "Continuous training for one released month: Glue processes it with its train months, then the SageMaker pipeline starts with the months the rule computed and the flow waits for its outcome. It never approves or deploys: a registered candidate waits for a person (PendingManualApproval).",
+  "QueryLanguage": "JSONata",
+  "StartAt": "ProcessMonths",
+  "States": {
+    "ProcessMonths": {
+      "Type": "Task",
+      "Comment": "Glue zone_hourly for the test month and its train months; rerunning replaces only those partitions",
+      "Resource": "arn:aws:states:::glue:startJobRun.sync",
+      "Arguments": {
+        "JobName": "${glue_job_name}",
+        "Arguments": {
+          "--months": "{% $states.input.glue_months %}"
+        }
+      },
+      "Assign": {
+        "request": "{% $states.input %}",
+        "waits": 0
+      },
+      "Retry": [
+        {
+          "Comment": "The job allows one run at a time; months landing together queue here",
+          "ErrorEquals": ["Glue.ConcurrentRunsExceededException"],
+          "IntervalSeconds": 60,
+          "BackoffRate": 1.5,
+          "MaxIntervalSeconds": 300,
+          "MaxAttempts": 12
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Output": {
+            "error": "{% $states.errorOutput %}"
+          },
+          "Next": "GlueFailed"
+        }
+      ],
+      "Next": "PipelineNeeded"
+    },
+    "PipelineNeeded": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Condition": "{% $request.start_pipeline %}",
+          "Next": "CheckPipelineFree"
+        }
+      ],
+      "Default": "ProcessedOnly"
+    },
+    "CheckPipelineFree": {
+      "Type": "Task",
+      "Comment": "One execution at a time (training jobs of two runs could exceed the account's instance quota); manual runs count too",
+      "Resource": "arn:aws:states:::aws-sdk:sagemaker:listPipelineExecutions",
+      "Arguments": {
+        "PipelineName": "${pipeline_name}",
+        "SortBy": "CreationTime",
+        "SortOrder": "Descending",
+        "MaxResults": 20
+      },
+      "Assign": {
+        "running": "{% $count($states.result.PipelineExecutionSummaries[PipelineExecutionStatus = 'Executing']) %}",
+        "waits": "{% $waits + 1 %}"
+      },
+      "Retry": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "IntervalSeconds": 10,
+          "BackoffRate": 2,
+          "MaxAttempts": 3
+        }
+      ],
+      "Next": "PipelineFree"
+    },
+    "PipelineFree": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Condition": "{% $running = 0 %}",
+          "Next": "StartPipeline"
+        },
+        {
+          "Condition": "{% $waits >= ${max_waits} %}",
+          "Next": "PipelineBusy"
+        }
+      ],
+      "Default": "WaitForFreePipeline"
+    },
+    "WaitForFreePipeline": {
+      "Type": "Wait",
+      "Seconds": 120,
+      "Next": "CheckPipelineFree"
+    },
+    "PipelineBusy": {
+      "Type": "Fail",
+      "Error": "PipelineBusy",
+      "Cause": "{% 'Another execution of the pipeline was still running after ' & $string($waits) & ' checks; not started' %}"
+    },
+    "ProcessedOnly": {
+      "Type": "Succeed",
+      "Output": {
+        "month": "{% $request.month %}",
+        "outcome": "processed only, no pipeline run",
+        "reason": "{% $request.reason %}"
+      }
+    },
+    "StartPipeline": {
+      "Type": "Task",
+      "Comment": "ClientRequestToken makes a repeated start for the same month return the same execution",
+      "Resource": "arn:aws:states:::aws-sdk:sagemaker:startPipelineExecution",
+      "Arguments": {
+        "PipelineName": "${pipeline_name}",
+        "PipelineExecutionDisplayName": "{% 'ct-' & $request.month %}",
+        "PipelineExecutionDescription": "{% 'Continuous training: train ' & $request.train_month & ', test ' & $request.test_month %}",
+        "ClientRequestToken": "{% 'continuous-training-test-month-' & $request.month %}",
+        "PipelineParameters": [
+          {
+            "Name": "TrainMonth",
+            "Value": "{% $request.train_month %}"
+          },
+          {
+            "Name": "TestMonth",
+            "Value": "{% $request.test_month %}"
+          }
+        ]
+      },
+      "Assign": {
+        "execution_arn": "{% $states.result.PipelineExecutionArn %}",
+        "polls": 0
+      },
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Output": {
+            "error": "{% $states.errorOutput %}"
+          },
+          "Next": "PipelineStartFailed"
+        }
+      ],
+      "Next": "WaitForPipeline"
+    },
+    "WaitForPipeline": {
+      "Type": "Wait",
+      "Seconds": 60,
+      "Next": "CheckPipeline"
+    },
+    "CheckPipeline": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:sagemaker:describePipelineExecution",
+      "Arguments": {
+        "PipelineExecutionArn": "{% $execution_arn %}"
+      },
+      "Assign": {
+        "status": "{% $states.result.PipelineExecutionStatus %}",
+        "polls": "{% $polls + 1 %}"
+      },
+      "Retry": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "IntervalSeconds": 10,
+          "BackoffRate": 2,
+          "MaxAttempts": 3
+        }
+      ],
+      "Next": "PipelineDone"
+    },
+    "PipelineDone": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Condition": "{% $status = 'Succeeded' %}",
+          "Next": "CandidateRegistered"
+        },
+        {
+          "Condition": "{% $status in ['Failed', 'Stopped'] %}",
+          "Next": "FindFailedSteps"
+        },
+        {
+          "Condition": "{% $polls >= ${max_polls} %}",
+          "Next": "PipelineTimedOut"
+        }
+      ],
+      "Default": "WaitForPipeline"
+    },
+    "CandidateRegistered": {
+      "Type": "Succeed",
+      "Output": {
+        "month": "{% $request.month %}",
+        "outcome": "candidate registered as PendingManualApproval; approving it (scripts/approve_model.py) is up to a person",
+        "train_month": "{% $request.train_month %}",
+        "test_month": "{% $request.test_month %}",
+        "pipeline_execution": "{% $execution_arn %}"
+      }
+    },
+    "FindFailedSteps": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:sagemaker:listPipelineExecutionSteps",
+      "Arguments": {
+        "PipelineExecutionArn": "{% $execution_arn %}"
+      },
+      "Assign": {
+        "failed": "{% [$states.result.PipelineExecutionSteps[StepStatus = 'Failed'].{'step': StepName, 'reason': FailureReason}] %}"
+      },
+      "Next": "GateOrError"
+    },
+    "GateOrError": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Condition": "{% $count($failed[step in ['BaselineGateFailed', 'ChampionGateFailed']]) > 0 %}",
+          "Next": "RejectedByGate"
+        }
+      ],
+      "Default": "PipelineFailed"
+    },
+    "RejectedByGate": {
+      "Type": "Succeed",
+      "Comment": "A gate saying no is a normal outcome, not a failure",
+      "Output": {
+        "month": "{% $request.month %}",
+        "outcome": "not registered: a gate rejected the challenger",
+        "train_month": "{% $request.train_month %}",
+        "test_month": "{% $request.test_month %}",
+        "failed_steps": "{% $failed %}",
+        "pipeline_execution": "{% $execution_arn %}"
+      }
+    },
+    "PipelineFailed": {
+      "Type": "Fail",
+      "Error": "PipelineFailed",
+      "Cause": "{% 'The pipeline failed outside the gates: ' & $string($failed) %}"
+    },
+    "PipelineTimedOut": {
+      "Type": "Fail",
+      "Error": "PipelineTimedOut",
+      "Cause": "{% 'Still ' & $status & ' after ' & $string($polls) & ' checks: ' & $execution_arn %}"
+    },
+    "GlueFailed": {
+      "Type": "Fail",
+      "Error": "GlueJobFailed",
+      "Cause": "{% $string($states.input.error) %}"
+    },
+    "PipelineStartFailed": {
+      "Type": "Fail",
+      "Error": "PipelineStartFailed",
+      "Cause": "{% $string($states.input.error) %}"
+    }
+  }
+}

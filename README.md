@@ -42,8 +42,11 @@ matching the laptop run:
 
 ```mermaid
 flowchart LR
-  TLC[NYC TLC trip files] -->|ingest_data.py, SHA-256 pinned| RAW[(S3 raw/)]
-  RAW --> GLUE[Glue job zone_hourly] --> PROC[(S3 processed/)]
+  TLC[NYC TLC trip files] -->|ingest_data.py / release_month.py, SHA-256 pinned| RAW[(S3 raw/)]
+  RAW -->|Object Created| CTR[EventBridge + router Lambda: manifest months only, one flow per month]
+  CTR --> SFN[Step Functions: continuous training]
+  SFN -->|1. month + train months| GLUE[Glue job zone_hourly] --> PROC[(S3 processed/)]
+  SFN -->|2. start, months by rule| PIPE
   PROC --> PIPE
 
   subgraph PIPE[SageMaker Pipeline]
@@ -75,14 +78,15 @@ flowchart LR
 
 | Area | What happens | Where |
 |---|---|---|
-| **Data** | Three months of NYC yellow-taxi trips (Aug train, Sep test, Jan held out for drift). Files are pinned by SHA-256, size and row count, so every session uses identical bytes. Glue filters bad trips and builds a zone × hour grid with zero-trip hours filled in. | [config/](config/), [src/glue/](src/glue/zone_hourly.py) |
+| **Data** | Four months of NYC yellow-taxi trips (Jul, Aug, Sep; Jan held out for drift). Files are pinned by SHA-256, size and row count, so every session uses identical bytes. Glue filters bad trips and builds a zone × hour grid with zero-trip hours filled in. One rule picks a run's months: test on the newest (or just released) month, train on the month before. | [config/](config/data.yaml), [src/glue/](src/glue/zone_hourly.py) |
+| **Continuous training** | Uploading a month to `raw/yellow/` starts it: EventBridge → a router Lambda (only months in the manifest, at the pinned size; one Step Functions execution per month, so a repeated upload starts nothing) → Step Functions runs Glue for the month and its train month, waits for any running pipeline, starts the pipeline with the computed months and records the outcome. Never approves or deploys; failures alarm. | [src/ct/](src/ct/ct_router.py), [terraform/modules/ct/](terraform/modules/ct/main.tf) |
 | **Pipeline and gates** | Features use only data at least 24 h old (lags, 7-day mean). Built-in XGBoost with `count:poisson`. Evaluate scores the new model (challenger), the baseline and the champion (latest Approved version, found at run time) on the same test rows. Registered only if its MAE is ≥ 5% below the baseline **and** no worse than the champion's; a failed gate says which and by how much. | [src/pipeline/](src/pipeline/pipeline.py) |
 | **Tracking** | One MLflow run per pipeline execution: params, metrics, both gate outcomes, `evaluation.json`. The registered version carries `git_sha`, `mlflow_run_id` and the champion comparison. | [evaluate.py](src/pipeline/evaluate.py) |
 | **Deployment** | Approval is the trigger. EventBridge → Lambda → model, endpoint config (100% data capture) → endpoint. Idempotent, with errors alarmed. | [src/deploy/](src/deploy/deploy_endpoint.py) |
 | **Monitoring** | When the endpoint reaches InService, a Lambda builds the served version's baseline from its own training features (skipped if it exists; errors alarmed). An hourly Lambda compares captured requests with that baseline (KS distance minus a small-sample allowance, threshold 0.1). It publishes CloudWatch metrics, writes JSON reports, and an alarm emails through SNS. A second hourly Lambda joins each prediction with the actual trips for its zone and hour (inference ID `<zone>\|<hour>`), computes MAE/RMSE/WAPE with the pipeline's own functions, and alarms if MAE is more than 1.25× the evaluation MAE. | [src/monitoring/](src/monitoring/drift_lambda.py), [docs/monitoring.md](docs/monitoring.md) |
-| **CI/CD** | PRs: checks, tests, `terraform test`, then a read-only plan in the job summary. Main: Run Pipeline (continuous training). Manual typed `apply`. No stored keys: OIDC, one role per GitHub environment. | [.github/workflows/](.github/workflows/) |
+| **CI/CD** | PRs: checks, tests, `terraform test`, then a read-only plan in the job summary. Main: Run Pipeline (retrain on code changes; one execution at a time). Manual typed `apply`. No stored keys: OIDC, one role per GitHub environment. | [.github/workflows/](.github/workflows/) |
 
-207 pytest tests and 4 `terraform test` runs (mocked AWS) run on pull requests.
+243 pytest tests and 7 `terraform test` runs (mocked AWS) run on pull requests.
 
 ## Design decisions
 
@@ -92,8 +96,9 @@ flowchart LR
 | Data pinned by SHA-256 manifest | Identical inputs every session, so results are comparable across accounts |
 | Built-in XGBoost, `count:poisson` | Targets are counts with 38–50% zeros; no custom container to maintain |
 | Gate against "same hour last week" | A model must beat the obvious seasonal rule before anyone looks at it |
-| Second gate: no worse than the champion (latest Approved version) | Beating a naive rule isn't enough if production already has a better model. A tie passes: a retrain on the same data reproduces the champion exactly (MAE 4.6486 in every run), and a person still approves |
+| Second gate: no worse than the champion (latest Approved version) | Beating a naive rule isn't enough if production already has a better model, and newer data doesn't automatically mean a better one: measured locally, a model trained on July scores MAE 4.5462 on September, better than the August retrain's 4.6486. A tie passes: a retrain on the same data reproduces the champion exactly (MAE 4.6486 in every run), and a person still approves |
 | Approval triggers deployment | The pipeline proposes, a person decides; one action, with an audit trail |
+| Continuous training in Step Functions, started by S3 events | Glue and the pipeline run for minutes, longer than a Lambda should wait; the execution graph shows every run. Executions are named after the month, so the same month can't start two runs |
 | Drift baseline built on the endpoint's InService event | Fires after every create, update and rollback; the Lambda re-reads what is served and traces it to its training run, so the baseline can't belong to another version |
 | Serverless MLflow App | MLflow tracking servers are blocked in the sandbox; Apps are allowed and need no start/stop |
 | Own drift Lambda, pure Python | Model Monitor is closed to new customers; the same distance computed exactly from a 0.5 MB baseline |
@@ -132,14 +137,14 @@ flowchart LR
 1. Start an AWS sandbox; `aws configure`.
 2. `./terraform/bootstrap-backend.sh`, then `terraform apply` (from the laptop the first time: it creates the CI roles).
 3. `gh variable set AWS_ACCOUNT_ID`.
-4. `python scripts/ingest_data.py`, run the Glue job, `python scripts/build_ground_truth.py`, then `python scripts/run_pipeline.py --wait` (or **Run Pipeline** in GitHub Actions).
+4. `python scripts/run_pipeline.py --no-start` (creates the pipeline), then `python scripts/ingest_data.py`: continuous training processes each month and runs the pipeline by itself. Then `python scripts/build_ground_truth.py`.
 5. `python scripts/approve_model.py`: approval deploys the endpoint, and its drift baseline is built automatically once it's InService. Then the drift and model-quality demos.
 
-Detailed commands, the drift and model-quality demos, CI/CD setup and Studio are in
+Detailed commands, the continuous-training, drift and model-quality demos, CI/CD setup and Studio are in
 [docs/runbook.md](docs/runbook.md).
 
 ## Credits and tools
 
 - **Data:** [NYC Taxi & Limousine Commission trip records](https://www.nyc.gov/site/tlc/about/tlc-trip-record-data.page).
-- **Tools:** Terraform 1.16 (AWS provider 6.74), AWS (S3, Glue, SageMaker, EventBridge, Lambda, CloudWatch, SNS), SageMaker Python SDK 3.30, XGBoost 3.2, MLflow 3.16, Python 3.12, pandas, pyarrow, pytest, tflint, GitHub Actions, Claude Code (pair programming).
+- **Tools:** Terraform 1.16 (AWS provider 6.74), AWS (S3, Glue, SageMaker, EventBridge, Lambda, Step Functions, CloudWatch, SNS), SageMaker Python SDK 3.30, XGBoost 3.2, MLflow 3.16, Python 3.12, pandas, pyarrow, pytest, tflint, GitHub Actions, Claude Code (pair programming).
 - **Licence:** MIT, see [LICENSE](LICENSE).

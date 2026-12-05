@@ -43,6 +43,16 @@ output "quality_scheduler_role_arn" {
   value       = aws_iam_role.quality_scheduler.arn
 }
 
+output "ct_router_role_arn" {
+  description = "ARN of the role the continuous-training router Lambda runs as"
+  value       = aws_iam_role.ct_router.arn
+}
+
+output "ct_flow_role_arn" {
+  description = "ARN of the role the continuous-training Step Functions flow runs as"
+  value       = aws_iam_role.ct_flow.arn
+}
+
 output "drift_lambda_role_arn" {
   description = "ARN of the role the drift-check Lambda runs as"
   value       = aws_iam_role.drift_lambda.arn

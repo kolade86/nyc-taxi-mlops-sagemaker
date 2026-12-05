@@ -105,6 +105,21 @@ variable "pandas_layer_arn" {
   type        = string
 }
 
+variable "ct_router_function_name" {
+  description = "Name of the continuous-training router Lambda (for its log group ARN)"
+  type        = string
+}
+
+variable "ct_state_machine_name" {
+  description = "Name of the continuous-training Step Functions flow"
+  type        = string
+}
+
+variable "glue_job_name" {
+  description = "The zone_hourly Glue job (the continuous-training flow runs it)"
+  type        = string
+}
+
 variable "drift_metric_namespace" {
   description = "CloudWatch namespace the drift Lambda may publish to (and only that one)"
   type        = string
