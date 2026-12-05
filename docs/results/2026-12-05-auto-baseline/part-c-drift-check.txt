@@ -1,0 +1,2 @@
+Drift check on nyc-taxi-mlops-dev-zone-demand (version 2), window 2026-12-05T14:37 .. 2026-12-05T15:37 UTC
+  SKIPPED: 5 rows in the window, fewer than 500
