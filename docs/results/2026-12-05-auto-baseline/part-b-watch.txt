@@ -1,0 +1,5 @@
+Watching nyc-taxi-mlops-dev-zone-demand for version 2
+  10:31:52  InService  version 1  (nyc-taxi-mlops-dev-zone-demand-v1-20261205-145840)
+  10:32:22  Updating   version 1  (nyc-taxi-mlops-dev-zone-demand-v1-20261205-145840)
+  10:35:24  InService  version 2  (nyc-taxi-mlops-dev-zone-demand-v2-20261205-153156)
+InService: nyc-taxi-mlops-dev-zone-demand serves version 2 (model nyc-taxi-mlops-dev-zone-demand-v2), data capture on
