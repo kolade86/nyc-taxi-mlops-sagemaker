@@ -638,6 +638,155 @@ resource "aws_iam_role_policy" "baseline_lambda" {
 }
 
 # =============================================================================
+# Model-quality checker: Lambda role and Scheduler role
+# =============================================================================
+# Joins captured predictions (with their inference IDs) to ground truth and
+# compares the deployed version's live MAE with its evaluation MAE
+# (src/monitoring/quality_lambda.py). Read-only except its reports and
+# metrics.
+
+locals {
+  quality_function_arn = "arn:aws:lambda:${var.aws_region}:${var.account_id}:function:${var.quality_function_name}"
+}
+
+data "aws_iam_policy_document" "quality_lambda_assume" {
+  statement {
+    actions = ["sts:AssumeRole"]
+
+    principals {
+      type        = "Service"
+      identifiers = ["lambda.amazonaws.com"]
+    }
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:SourceAccount"
+      values   = [var.account_id]
+    }
+  }
+}
+
+resource "aws_iam_role" "quality_lambda" {
+  name               = "${local.name_prefix}-quality-lambda"
+  description        = "Hourly model-quality check on ${var.endpoint_name}: predictions vs actual trips"
+  assume_role_policy = data.aws_iam_policy_document.quality_lambda_assume.json
+}
+
+data "aws_iam_policy_document" "quality_lambda" {
+  # Which version is served and its package (for the evaluation MAE),
+  # traced endpoint -> config -> model -> package; all read-only
+  statement {
+    sid     = "TraceDeployedVersion"
+    actions = ["sagemaker:DescribeEndpoint", "sagemaker:DescribeEndpointConfig", "sagemaker:DescribeModel", "sagemaker:DescribeModelPackage"]
+    resources = [
+      "${local.sagemaker_arn_prefix}:endpoint/${var.endpoint_name}",
+      "${local.sagemaker_arn_prefix}:endpoint-config/${var.endpoint_name}-*",
+      "${local.sagemaker_arn_prefix}:model/${var.endpoint_name}-*",
+      "${local.sagemaker_arn_prefix}:model-package/${var.model_package_group_name}/*",
+    ]
+  }
+
+  # List the capture files of the window's hours (this endpoint's only)
+  statement {
+    sid       = "ListCaptures"
+    actions   = ["s3:ListBucket"]
+    resources = [var.artifacts_bucket_arn]
+
+    condition {
+      test     = "StringLike"
+      variable = "s3:prefix"
+      values   = ["datacapture/${var.endpoint_name}/*"]
+    }
+  }
+
+  # Read: captured requests and responses, the ground truth files, and the
+  # evaluation.json of this pipeline's runs (the deployed version's
+  # evaluation MAE). Not models, features or the data bucket.
+  statement {
+    sid     = "ReadCapturesGroundTruthEvaluation"
+    actions = ["s3:GetObject"]
+    resources = [
+      "${var.artifacts_bucket_arn}/datacapture/${var.endpoint_name}/*",
+      "${var.artifacts_bucket_arn}/monitoring/ground_truth/*",
+      "${var.artifacts_bucket_arn}/pipeline/${var.pipeline_name}/*/evaluation/evaluation.json",
+    ]
+  }
+
+  # Write the JSON quality reports; nothing else is writable
+  statement {
+    sid       = "WriteReports"
+    actions   = ["s3:PutObject"]
+    resources = ["${var.artifacts_bucket_arn}/monitoring/quality/*"]
+  }
+
+  # Quality metrics, in its own namespace only (PutMetricData has no
+  # resource ARNs; the namespace condition is how it is scoped)
+  statement {
+    sid       = "PublishQualityMetrics"
+    actions   = ["cloudwatch:PutMetricData"]
+    resources = ["*"]
+
+    condition {
+      test     = "StringEquals"
+      variable = "cloudwatch:namespace"
+      values   = [var.quality_metric_namespace]
+    }
+  }
+
+  # Its own logs (group created by Terraform)
+  statement {
+    sid       = "OwnLogs"
+    actions   = ["logs:CreateLogStream", "logs:PutLogEvents"]
+    resources = ["arn:aws:logs:${var.aws_region}:${var.account_id}:log-group:/aws/lambda/${var.quality_function_name}:*"]
+  }
+}
+
+resource "aws_iam_role_policy" "quality_lambda" {
+  name   = "quality-check"
+  role   = aws_iam_role.quality_lambda.id
+  policy = data.aws_iam_policy_document.quality_lambda.json
+}
+
+# EventBridge Scheduler assumes this role to invoke the quality Lambda, and
+# can do nothing else
+data "aws_iam_policy_document" "quality_scheduler_assume" {
+  statement {
+    actions = ["sts:AssumeRole"]
+
+    principals {
+      type        = "Service"
+      identifiers = ["scheduler.amazonaws.com"]
+    }
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:SourceAccount"
+      values   = [var.account_id]
+    }
+  }
+}
+
+resource "aws_iam_role" "quality_scheduler" {
+  name               = "${local.name_prefix}-quality-scheduler"
+  description        = "EventBridge Scheduler: invoke the model-quality Lambda hourly"
+  assume_role_policy = data.aws_iam_policy_document.quality_scheduler_assume.json
+}
+
+data "aws_iam_policy_document" "quality_scheduler" {
+  statement {
+    sid       = "InvokeQualityLambda"
+    actions   = ["lambda:InvokeFunction"]
+    resources = [local.quality_function_arn, "${local.quality_function_arn}:*"]
+  }
+}
+
+resource "aws_iam_role_policy" "quality_scheduler" {
+  name   = "invoke-quality-lambda"
+  role   = aws_iam_role.quality_scheduler.id
+  policy = data.aws_iam_policy_document.quality_scheduler.json
+}
+
+# =============================================================================
 # Glue job role
 # =============================================================================
 
@@ -1220,6 +1369,15 @@ data "aws_iam_policy_document" "github_apply" {
     sid       = "ManageProjectLambdas"
     actions   = ["lambda:*"]
     resources = ["arn:aws:lambda:${var.aws_region}:${var.account_id}:function:${var.project_name}-*"]
+  }
+
+  # The quality Lambda uses the AWS-managed "AWS SDK for pandas" layer
+  # (numpy for evaluate.py's metrics); attaching a layer version to a
+  # function needs GetLayerVersion on it. That layer only, read-only.
+  statement {
+    sid       = "UseManagedPandasLayer"
+    actions   = ["lambda:GetLayerVersion"]
+    resources = [var.pandas_layer_arn]
   }
 
   statement {

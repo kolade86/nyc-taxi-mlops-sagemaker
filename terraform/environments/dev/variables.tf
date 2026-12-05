@@ -83,3 +83,9 @@ variable "alert_email" {
     error_message = "alert_email must be an email address."
   }
 }
+
+variable "pandas_layer_version" {
+  description = "Version of the AWS-managed AWSSDKPandas-Python312 layer (32 = AWS SDK for pandas 3.18.0 in us-east-1; versions can differ by region, see https://aws-sdk-pandas.readthedocs.io/en/stable/layers.html)"
+  type        = number
+  default     = 32
+}

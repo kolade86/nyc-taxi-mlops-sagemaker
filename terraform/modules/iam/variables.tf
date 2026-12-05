@@ -90,6 +90,21 @@ variable "baseline_function_name" {
   type        = string
 }
 
+variable "quality_function_name" {
+  description = "Name of the model-quality Lambda (for its log group and the Scheduler's invoke permission)"
+  type        = string
+}
+
+variable "quality_metric_namespace" {
+  description = "CloudWatch namespace the quality Lambda may publish to (and only that one)"
+  type        = string
+}
+
+variable "pandas_layer_arn" {
+  description = "AWS-managed AWS SDK for pandas layer version the quality Lambda uses (the apply role may read it)"
+  type        = string
+}
+
 variable "drift_metric_namespace" {
   description = "CloudWatch namespace the drift Lambda may publish to (and only that one)"
   type        = string

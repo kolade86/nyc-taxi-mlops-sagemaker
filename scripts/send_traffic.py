@@ -17,6 +17,11 @@ night, which would look like drift even for a normal month.
 One row per request: each request becomes one data capture record (the drift
 check also handles multi-row requests, but one row each keeps it simple). At the default 5 requests/second, 1,000 rows
 take about 3.5 minutes.
+
+Each request carries an inference ID naming the zone and hour it forecasts,
+"<zone>|<pickup hour>" (src/monitoring/ground_truth.py), sent as
+InvokeEndpoint's InferenceId. Data capture stores it with the request and
+response, and the model-quality check joins on it with the actual trips.
 """
 
 from __future__ import annotations
@@ -30,7 +35,10 @@ import boto3
 import pandas as pd
 
 from endpoint_info import from_terraform, region
-from month_features import F, ProcessedData, month_features
+from month_features import REPO_ROOT, F, ProcessedData, month_features
+
+sys.path.insert(0, str(REPO_ROOT / "src" / "monitoring"))
+from ground_truth import inference_id  # noqa: E402
 
 
 def select_rows(rows: pd.DataFrame, n: int, zone: int | None = None, start: str | None = None,
@@ -57,6 +65,11 @@ def payload_lines(rows: pd.DataFrame) -> list[str]:
     return rows[F.FEATURES].to_csv(header=False, index=False, lineterminator="\n").splitlines()
 
 
+def inference_ids(rows: pd.DataFrame) -> list[str]:
+    """One "<zone>|<pickup hour>" per row: what that request forecasts."""
+    return [inference_id(z, h) for z, h in zip(rows["PULocationID"], rows["pickup_hour"])]
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--month", required=True, help="YYYY-MM: 2026-09 for normal traffic, 2026-01 for drift")
@@ -80,10 +93,10 @@ def main(argv=None) -> int:
     print(f"{len(rows):,} rows from {args.month}"
           + (f", zone {args.zone}" if args.zone else "") + (f", from {args.start}" if args.start else ""))
 
-    lines = payload_lines(rows)
+    lines, ids = payload_lines(rows), inference_ids(rows)
     if args.dry_run:
-        for (_, row), line in list(zip(rows.iterrows(), lines))[:5]:
-            print(f"  {row['pickup_hour']}  {line}   (actual {int(row['trips'])})")
+        for (_, row), line, rid in list(zip(rows.iterrows(), lines, ids))[:5]:
+            print(f"  {rid:<24} {line}   (actual {int(row['trips'])})")
         return 0
 
     endpoint = from_terraform(args.endpoint, "endpoint_name")
@@ -92,10 +105,11 @@ def main(argv=None) -> int:
     print(f"Sending to {endpoint} at {args.rate:g}/s (about {len(rows) / args.rate / 60:.1f} min)")
     errors, abs_err, started = 0, 0.0, time.time()
     window_start = datetime.now(timezone.utc).replace(microsecond=0)
-    for i, (line, actual) in enumerate(zip(lines, rows["trips"]), 1):
+    for i, (line, rid, actual) in enumerate(zip(lines, ids, rows["trips"]), 1):
         t0 = time.time()
         try:
-            response = runtime.invoke_endpoint(EndpointName=endpoint, ContentType="text/csv", Body=line)
+            response = runtime.invoke_endpoint(EndpointName=endpoint, ContentType="text/csv", Body=line,
+                                               InferenceId=rid)
             abs_err += abs(float(response["Body"].read().decode().strip()) - actual)
         except Exception as exc:  # keep going; report at the end
             errors += 1
@@ -109,8 +123,10 @@ def main(argv=None) -> int:
           + (f", MAE vs actual {abs_err / ok:.2f}" if ok else ""))
     window_end = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(seconds=1)
     print("Captured under s3://<artifacts>/datacapture/ (files appear a few minutes later).")
-    print("Drift check on exactly this traffic (wait ~3 minutes first):\n"
-          f"  python scripts/run_drift_check.py --start {window_start:%Y-%m-%dT%H:%M:%SZ} --end {window_end:%Y-%m-%dT%H:%M:%SZ}")
+    span = f"--start {window_start:%Y-%m-%dT%H:%M:%SZ} --end {window_end:%Y-%m-%dT%H:%M:%SZ}"
+    print("Checks on exactly this traffic (wait ~3 minutes first):\n"
+          f"  python scripts/run_drift_check.py {span}\n"
+          f"  python scripts/run_quality_check.py {span}")
     return 0 if errors == 0 else 1
 
 

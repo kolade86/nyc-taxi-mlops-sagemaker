@@ -12,7 +12,9 @@ its model artifact path s3://<artifacts>/pipeline/<name>/<execution>/models/...
 -> .../<execution>/features/test_with_header/test.csv. The features are sent
 in training order without the label, as headerless CSV.
 
-Each call is recorded by the endpoint's data capture (datacapture/ prefix).
+One request per row, each with an inference ID "<zone>|<pickup hour>"
+(InvokeEndpoint's InferenceId), so data capture records which zone-hour it
+forecasts and the model-quality check can join it with the actual trips.
 """
 
 from __future__ import annotations
@@ -26,6 +28,10 @@ import boto3
 import pandas as pd
 
 from endpoint_info import deployed, from_terraform, region
+from month_features import REPO_ROOT
+
+sys.path.insert(0, str(REPO_ROOT / "src" / "monitoring"))
+from ground_truth import inference_id  # noqa: E402
 
 NON_FEATURE_COLUMNS = ("pickup_hour", "trips")  # same as src/pipeline/evaluate.py
 
@@ -69,6 +75,11 @@ def choose_rows(test: pd.DataFrame, n: int, zone: int | None = None, start: str 
     return test.head(n)
 
 
+def row_ids(rows: pd.DataFrame) -> list[str]:
+    """Inference ID per row: "<zone>|<pickup hour>"."""
+    return [inference_id(z, pd.Timestamp(h)) for z, h in zip(rows["PULocationID"], rows["pickup_hour"])]
+
+
 def parse_predictions(body: str) -> list[float]:
     """Built-in XGBoost answers with comma- or newline-separated numbers."""
     return [float(x) for x in re.split(r"[,\s]+", body.strip()) if x]
@@ -96,12 +107,14 @@ def main(argv=None) -> int:
     print(f"{len(rows)} rows from {uri}"
           + (f", zone {args.zone}" if args.zone else "") + (f", from {args.start}" if args.start else ""))
 
-    response = runtime.invoke_endpoint(
-        EndpointName=endpoint, ContentType="text/csv", Accept="text/csv", Body=payload(rows)
-    )
-    predictions = parse_predictions(response["Body"].read().decode("utf-8"))
-    if len(predictions) != len(rows):
-        sys.exit(f"Got {len(predictions)} predictions for {len(rows)} rows: {predictions}")
+    predictions = []
+    for i, rid in enumerate(row_ids(rows)):
+        response = runtime.invoke_endpoint(EndpointName=endpoint, ContentType="text/csv", Accept="text/csv",
+                                           Body=payload(rows.iloc[[i]]), InferenceId=rid)
+        values = parse_predictions(response["Body"].read().decode("utf-8"))
+        if len(values) != 1:
+            sys.exit(f"Got {len(values)} predictions for 1 row ({rid}): {values}")
+        predictions += values
 
     table = pd.DataFrame(
         {

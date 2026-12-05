@@ -27,3 +27,18 @@ output "alarm_name" {
   description = "CloudWatch alarm on MaxFeatureDrift"
   value       = aws_cloudwatch_metric_alarm.drift.alarm_name
 }
+
+output "quality_function_name" {
+  description = "Name of the model-quality Lambda"
+  value       = aws_lambda_function.quality.function_name
+}
+
+output "quality_alarm_name" {
+  description = "CloudWatch alarm on MAEvsEvaluation"
+  value       = aws_cloudwatch_metric_alarm.quality.alarm_name
+}
+
+output "quality_errors_alarm_name" {
+  description = "CloudWatch alarm on model-quality Lambda errors"
+  value       = aws_cloudwatch_metric_alarm.quality_errors.alarm_name
+}

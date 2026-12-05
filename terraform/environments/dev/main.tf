@@ -30,6 +30,14 @@ locals {
   drift_metric_namespace = "${var.project_name}/drift"
   # Builds the deployed version's baseline when the endpoint reaches InService
   baseline_function_name = "${var.project_name}-${local.environment}-drift-baseline"
+
+  # Model quality: predictions vs actual trips. Its own namespace (not
+  # <project>/drift: these are accuracy metrics, not drift)
+  quality_function_name    = "${var.project_name}-${local.environment}-quality-check"
+  quality_metric_namespace = "${var.project_name}/quality"
+  # AWS-managed layer (account 336392948345 is AWS's, the same in every
+  # region); gives the quality Lambda numpy for evaluate.py
+  pandas_layer_arn = "arn:aws:lambda:${var.aws_region}:336392948345:layer:AWSSDKPandas-Python312:${var.pandas_layer_version}"
 }
 
 data "aws_caller_identity" "current" {}
@@ -68,6 +76,10 @@ module "iam" {
   drift_function_name    = local.drift_function_name
   drift_metric_namespace = local.drift_metric_namespace
   baseline_function_name = local.baseline_function_name
+
+  quality_function_name    = local.quality_function_name
+  quality_metric_namespace = local.quality_metric_namespace
+  pandas_layer_arn         = local.pandas_layer_arn
 }
 
 module "glue" {
@@ -127,4 +139,11 @@ module "monitoring" {
   baseline_function_name   = local.baseline_function_name
   baseline_lambda_role_arn = module.iam.baseline_lambda_role_arn
   model_package_group_name = module.registry.model_package_group_name
+
+  quality_function_name      = local.quality_function_name
+  quality_lambda_role_arn    = module.iam.quality_lambda_role_arn
+  quality_scheduler_role_arn = module.iam.quality_scheduler_role_arn
+  quality_metric_namespace   = local.quality_metric_namespace
+  evaluate_source_path       = "${path.root}/../../../src/pipeline/evaluate.py"
+  pandas_layer_arn           = local.pandas_layer_arn
 }
