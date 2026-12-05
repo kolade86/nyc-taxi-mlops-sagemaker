@@ -1,0 +1,19 @@
+Model-quality check on nyc-taxi-mlops-dev-zone-demand (version 2), window 2026-12-05T16:13 .. 2026-12-05T16:20 UTC
+  1,999 requests, 1,999 matched with actual trips
+  SKIPPED: 1999 matched rows in the window, fewer than 2000
+  report: s3://nyc-taxi-mlops-dev-851725173086-artifacts/monitoring/quality/2026/12/05/20261205T162005Z-skipped.json
+
+Model-quality check on nyc-taxi-mlops-dev-zone-demand (version 2), window 2026-12-05T16:13 .. 2026-12-05T16:21 UTC
+  2,000 requests, 2,000 matched with actual trips
+  MAE  4.530 trips per zone-hour (at evaluation: 4.649)
+  RMSE 17.57, WAPE 22.7%
+  RESULT: ok, MAE 0.975x evaluation (2.5% better than at evaluation), threshold 1.25
+  report: s3://nyc-taxi-mlops-dev-851725173086-artifacts/monitoring/quality/2026/12/05/20261205T162100Z-ok.json
+
+Model-quality check on nyc-taxi-mlops-dev-zone-demand (version 2), window 2026-12-05T16:25 .. 2026-12-05T16:33 UTC
+  2,000 requests, 2,000 matched with actual trips
+  MAE  4.606 trips per zone-hour (at evaluation: 4.649)
+  RMSE 15.52, WAPE 25.4%
+  RESULT: ok, MAE 0.991x evaluation (0.9% better than at evaluation), threshold 1.25
+  report: s3://nyc-taxi-mlops-dev-851725173086-artifacts/monitoring/quality/2026/12/05/20261205T163321Z-ok.json
+

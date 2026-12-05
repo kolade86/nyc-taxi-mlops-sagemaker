@@ -1,0 +1,1 @@
+ALARM	2026-12-05T11:40:33.838000-05:00	Threshold Crossed: 1 out of the last 1 datapoints [0.20100574774585528 (05/12/26 16:35:00)] was greater than or equal to the threshold (0.1) (minimum 1 datapoint for OK -> ALARM transition).
