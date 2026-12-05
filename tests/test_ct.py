@@ -275,6 +275,56 @@ def test_flow_outcomes():
     assert states["PipelineFree"]["Choices"][0] == {"Condition": "{% $running = 0 %}", "Next": "StartPipeline"}
     retry = states["ProcessMonths"]["Retry"][0]
     assert retry["ErrorEquals"] == ["Glue.ConcurrentRunsExceededException"]
+    assert retry["MaxDelaySeconds"] == 300
+
+
+# Fields the Step Functions schema accepts in a JSONata state machine (ASL).
+# The first real apply failed on "MaxIntervalSeconds" in a Retry, which
+# terraform validate and the mocked terraform test can't see: AWS validates
+# the definition only when it is created.
+RETRIER_FIELDS = {"ErrorEquals", "IntervalSeconds", "MaxAttempts", "BackoffRate", "MaxDelaySeconds", "JitterStrategy"}
+CATCHER_FIELDS = {"ErrorEquals", "Next", "Output", "Assign"}
+CHOICE_RULE_FIELDS = {"Condition", "Next", "Output", "Assign", "Comment"}
+TOP_LEVEL_FIELDS = {"Comment", "QueryLanguage", "StartAt", "States", "TimeoutSeconds", "Version"}
+COMMON = {"Type", "Comment", "QueryLanguage"}
+STATE_FIELDS = {
+    "Task": COMMON | {"Resource", "Arguments", "Output", "Assign", "Next", "End", "Retry", "Catch",
+                      "TimeoutSeconds", "TimeoutSecondsPath", "HeartbeatSeconds", "HeartbeatSecondsPath", "Credentials"},
+    "Choice": COMMON | {"Choices", "Default", "Output", "Assign"},
+    "Wait": COMMON | {"Seconds", "Timestamp", "Next", "End", "Output", "Assign"},
+    "Pass": COMMON | {"Output", "Assign", "Next", "End"},
+    "Succeed": COMMON | {"Output"},
+    "Fail": COMMON | {"Error", "Cause"},
+}
+# JSONPath-only fields: not allowed once QueryLanguage is JSONata
+JSONPATH_ONLY = {"Parameters", "ResultPath", "ResultSelector", "InputPath", "OutputPath", "Variable",
+                 "SecondsPath", "TimestampPath", "ErrorPath", "CausePath"}
+
+
+def test_flow_uses_only_fields_the_schema_supports():
+    asl = definition()
+    assert set(asl) <= TOP_LEVEL_FIELDS, set(asl) - TOP_LEVEL_FIELDS
+    problems = []
+    for name, state in asl["States"].items():
+        allowed = STATE_FIELDS.get(state["Type"])
+        if allowed is None:
+            problems.append(f"{name}: state type {state['Type']} not covered by this test")
+            continue
+        problems += [f"{name}: {f}" for f in set(state) - allowed]
+        problems += [f"{name}: JSONPath-only {f}" for f in set(state) & JSONPATH_ONLY]
+        for retrier in state.get("Retry", []):
+            problems += [f"{name} Retry: {f}" for f in set(retrier) - RETRIER_FIELDS]
+        for catcher in state.get("Catch", []):
+            problems += [f"{name} Catch: {f}" for f in set(catcher) - CATCHER_FIELDS]
+        for rule in state.get("Choices", []):
+            problems += [f"{name} Choices: {f}" for f in set(rule) - CHOICE_RULE_FIELDS]
+    assert not problems, problems
+
+
+def test_the_schema_check_catches_the_field_that_failed_the_apply():
+    """The check above would have stopped the first apply's error."""
+    bad = {"ErrorEquals": ["States.ALL"], "IntervalSeconds": 60, "MaxIntervalSeconds": 300}
+    assert set(bad) - RETRIER_FIELDS == {"MaxIntervalSeconds"}
 
 
 # ---- features.py: training windows ----------------------------------------------------

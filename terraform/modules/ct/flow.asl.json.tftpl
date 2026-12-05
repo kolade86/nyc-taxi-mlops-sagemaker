@@ -5,7 +5,7 @@
   "States": {
     "ProcessMonths": {
       "Type": "Task",
-      "Comment": "Glue zone_hourly for the test month and its train months; rerunning replaces only those partitions",
+      "Comment": "Glue zone_hourly for the test month and its train months; rerunning replaces only those partitions. The job allows one run at a time, so months landing together queue in the Retry (waits of 60 s growing to at most 300 s).",
       "Resource": "arn:aws:states:::glue:startJobRun.sync",
       "Arguments": {
         "JobName": "${glue_job_name}",
@@ -19,11 +19,10 @@
       },
       "Retry": [
         {
-          "Comment": "The job allows one run at a time; months landing together queue here",
           "ErrorEquals": ["Glue.ConcurrentRunsExceededException"],
           "IntervalSeconds": 60,
           "BackoffRate": 1.5,
-          "MaxIntervalSeconds": 300,
+          "MaxDelaySeconds": 300,
           "MaxAttempts": 12
         }
       ],
