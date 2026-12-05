@@ -7,8 +7,8 @@
 
 Run once per session after the Glue job (runbook step 8). Reads the
 processed Glue output (processed/zone_hourly) for every month in
-config/data.yaml and writes one compact file per month the endpoint is
-asked about (roles test and drift: 2026-09 and 2026-01) to
+config/data.yaml and writes one compact file per month (the endpoint can be
+asked about any of them; the demos use 2026-09 and 2026-01) to
 
     s3://<artifacts>/monitoring/ground_truth/<YYYY-MM>.json   (about 0.6 MB each)
 
@@ -39,16 +39,15 @@ import ground_truth as G  # noqa: E402
 from endpoint_info import from_terraform, region  # noqa: E402
 from month_features import PREFIX, F, ProcessedData  # noqa: E402
 
-SERVING_ROLES = ("test", "drift")
 
 
 def config_months() -> tuple[list[str], list[str]]:
-    """(all months, months the endpoint is asked about) from config/data.yaml."""
+    """(all months, months to write ground truth for: all of them) from config/data.yaml."""
     import yaml
 
     config = yaml.safe_load((REPO_ROOT / "config" / "data.yaml").read_text(encoding="utf-8"))
     months = [(f"{m['year']:04d}-{m['month']:02d}", m["role"]) for m in config["months"]]
-    return [m for m, _ in months], [m for m, role in months if role in SERVING_ROLES]
+    return [m for m, _ in months], [m for m, _ in months]
 
 
 def build(source: ProcessedData, all_months: list[str], serve_months: list[str], source_label: str) -> list[dict]:
@@ -68,7 +67,7 @@ def build(source: ProcessedData, all_months: list[str], serve_months: list[str],
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--months", help="comma-separated YYYY-MM to write (default: test and drift months)")
+    parser.add_argument("--months", help="comma-separated YYYY-MM to write (default: every month in config/data.yaml)")
     parser.add_argument("--processed-dir", help="local processed/zone_hourly copy (default: S3)")
     parser.add_argument("--bucket", help="data bucket (default: terraform output data_bucket_name)")
     parser.add_argument("--artifacts-bucket", help="default: terraform output artifacts_bucket_name")

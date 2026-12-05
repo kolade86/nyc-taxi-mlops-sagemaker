@@ -110,6 +110,7 @@ def build_pipeline(
     train_month_default: str,
     test_month_default: str,
     mlflow_tracking_arn_default: str = "none",
+    git_sha_default: str = "unknown",
     session: PipelineSession | None = None,
 ) -> Pipeline:
     """Return the pipeline definition.
@@ -122,6 +123,8 @@ def build_pipeline(
 
     # ---- Parameters: defaults here, overridable per execution ---------------
     data_bucket = ParameterString("DataBucket", default_value=data_bucket_default)
+    # TrainMonth: "YYYY-MM", or a comma-separated train window (the month
+    # rule in config/data.yaml decides; see src/ct/months.py)
     train_month = ParameterString("TrainMonth", default_value=train_month_default)
     test_month = ParameterString("TestMonth", default_value=test_month_default)
     processing_instance = ParameterString("ProcessingInstanceType", default_value="ml.m5.large")
@@ -135,7 +138,9 @@ def build_pipeline(
     # "Champion gate rule"); 0.01 would demand 1% better; -0.01 would
     # tolerate 1% worse.
     min_champion_improvement = ParameterFloat("MinChampionImprovement", default_value=0.0)
-    git_sha = ParameterString("GitSha", default_value="unknown")
+    # The commit of the code uploaded with this definition, so executions
+    # started without parameters (continuous training) record it too
+    git_sha = ParameterString("GitSha", default_value=git_sha_default)
     # MLflow App ARN (= tracking URI). "none" turns tracking off; tracking
     # problems never fail the pipeline (see evaluate.py).
     mlflow_arn = ParameterString("MlflowTrackingArn", default_value=mlflow_tracking_arn_default)

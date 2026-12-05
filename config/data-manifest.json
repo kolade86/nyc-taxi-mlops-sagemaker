@@ -1,9 +1,17 @@
 {
-  "generated": "2026-11-28",
+  "generated": "2026-12-05",
   "files": {
+    "yellow_tripdata_2026-07.parquet": {
+      "url": "https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_2026-07.parquet",
+      "role": "data",
+      "s3_key": "raw/yellow/year=2026/month=07/yellow_tripdata_2026-07.parquet",
+      "sha256": "3260bb629c2f334055f8a566cbb02c15476b15120c45d7ad0aae46fc4bb06612",
+      "size_bytes": 61685033,
+      "rows": 3530109
+    },
     "yellow_tripdata_2026-08.parquet": {
       "url": "https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_2026-08.parquet",
-      "role": "train",
+      "role": "data",
       "s3_key": "raw/yellow/year=2026/month=08/yellow_tripdata_2026-08.parquet",
       "sha256": "6683a025443afcbb28ac4f238fcbb6334767dc69fab4a16b1eb16a78dcd013cd",
       "size_bytes": 59043961,
@@ -11,7 +19,7 @@
     },
     "yellow_tripdata_2026-09.parquet": {
       "url": "https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_2026-09.parquet",
-      "role": "test",
+      "role": "data",
       "s3_key": "raw/yellow/year=2026/month=09/yellow_tripdata_2026-09.parquet",
       "sha256": "32d8d883e3fb9c0d681f4d47b205afe0fcb2a4830739673b4dd3bafbac9b0086",
       "size_bytes": 67374896,

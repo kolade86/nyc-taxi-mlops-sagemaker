@@ -9,6 +9,14 @@ ingests exactly the same bytes.
     python scripts/ingest_data.py --dry-run        # download, verify, print plan
     python scripts/ingest_data.py --bucket NAME    # skip the terraform lookup
     python scripts/ingest_data.py --write-manifest # (re)pin the manifest
+    python scripts/ingest_data.py --hold-back 2026-09
+                                     # everything except that month, which
+                                     # scripts/release_month.py releases later
+
+Each month uploaded to raw/yellow/ starts the continuous-training flow
+(EventBridge -> router Lambda -> Step Functions): Glue processes it and,
+when the month rule allows, the pipeline trains on the months before it
+and tests on it. Nothing is approved or deployed automatically.
 
 S3 layout (data bucket):
     raw/yellow/year=YYYY/month=MM/yellow_tripdata_YYYY-MM.parquet
@@ -55,6 +63,14 @@ class SourceFile:
     @property
     def local_path(self) -> Path:
         return DATA_DIR / self.name
+
+    @property
+    def month(self) -> str | None:
+        """'2026-09' for a trip file, None for the zone lookup."""
+        if not self.s3_key.startswith("raw/yellow/"):
+            return None
+        year, month = (part.split("=")[1] for part in self.s3_key.split("/")[2:4])
+        return f"{year}-{month}"
 
 
 # ---------------------------------------------------------------------------
@@ -213,15 +229,16 @@ def bucket_from_terraform() -> str:
     return terraform_output("data_bucket_name")
 
 
-def upload(src: SourceFile, sha256: str, bucket: str, s3) -> None:
-    """Upload one file, skipping it if S3 already has the same content."""
+def upload(src: SourceFile, sha256: str, bucket: str, s3, force: bool = False) -> bool:
+    """Upload one file, skipping it if S3 already has the same content
+    (unless force). Returns True if it was uploaded."""
     from botocore.exceptions import ClientError
 
     try:
         head = s3.head_object(Bucket=bucket, Key=src.s3_key)
-        if head.get("Metadata", {}).get("sha256") == sha256:
+        if head.get("Metadata", {}).get("sha256") == sha256 and not force:
             print(f"  unchanged   s3://{bucket}/{src.s3_key}")
-            return
+            return False
     except ClientError as exc:
         if exc.response["Error"]["Code"] not in ("404", "NoSuchKey", "NotFound"):
             raise
@@ -232,6 +249,7 @@ def upload(src: SourceFile, sha256: str, bucket: str, s3) -> None:
         src.s3_key,
         ExtraArgs={"Metadata": {"sha256": sha256, "source-url": src.url}},
     )
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -260,6 +278,13 @@ def main(argv: list[str] | None = None) -> int:
         help="download and verify, then print the uploads instead of making them (no AWS calls)",
     )
     parser.add_argument(
+        "--hold-back",
+        action="append",
+        default=[],
+        metavar="YYYY-MM",
+        help="leave this month out (repeatable); release it later with scripts/release_month.py",
+    )
+    parser.add_argument(
         "--write-manifest",
         action="store_true",
         help="download and pin SHA-256, size and row count in config/data-manifest.json (no upload)",
@@ -271,6 +296,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.write_manifest:
         write_manifest(sources)
         return 0
+    unknown = set(args.hold_back) - {src.month for src in sources}
+    if unknown:
+        print(f"ERROR: --hold-back {', '.join(sorted(unknown))}: not a month in config/data.yaml", file=sys.stderr)
+        return 1
+    held = [src for src in sources if src.month in args.hold_back]
+    sources = [src for src in sources if src.month not in args.hold_back]
+    for src in held:
+        print(f"Held back {src.name}: release it with python scripts/release_month.py {src.month}")
 
     try:
         manifest = load_manifest()

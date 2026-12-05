@@ -8,8 +8,12 @@
 
 Names, buckets and the role come from terraform output (see tf_output.py for
 how the terraform binary is chosen; TERRAFORM_BIN overrides it), or from the
-flags. Train and test months default to the months marked train and test in
-config/data.yaml. The current git commit is recorded on the registered model.
+flags. Months follow the rule in config/data.yaml (src/ct/months.py): the
+test month is --test-month or the newest "data" month, and the train months
+are the ones right before it; the continuous-training flow uses the same
+rule. The current git commit is recorded on the registered model, and is
+the pipeline's default GitSha, so executions started by continuous training
+record the code they run.
 
 MLflow App (tracking URI):
   default                the project's app (terraform output mlflow_app_arn).
@@ -45,6 +49,9 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 PIPELINE_SRC = REPO_ROOT / "src" / "pipeline"
 CODE_FILES = ("features.py", "evaluate.py")
 sys.path.insert(0, str(PIPELINE_SRC))
+sys.path.insert(0, str(REPO_ROOT / "src" / "ct"))
+
+import months  # noqa: E402  (src/ct/months.py: the month rule)
 
 TERMINAL = {"Succeeded", "Failed", "Stopped"}
 MLFLOW_READY = {"Created", "Updated"}
@@ -52,13 +59,21 @@ NO_MLFLOW = "none"
 TF_DEV = "terraform -chdir=terraform/environments/dev"
 
 
-def months_from_config() -> tuple[str | None, str | None]:
-    """The months marked train and test in config/data.yaml."""
+def month_rule() -> dict:
+    """The month rule configuration from config/data.yaml (src/ct/months.py)."""
     import yaml
 
     config = yaml.safe_load((REPO_ROOT / "config" / "data.yaml").read_text(encoding="utf-8"))
-    by_role = {m["role"]: f"{int(m['year']):04d}-{int(m['month']):02d}" for m in config["months"]}
-    return by_role.get("train"), by_role.get("test")
+    return months.from_yaml(config)
+
+
+def months_for(test_month: str | None, cfg: dict) -> tuple[str, str]:
+    """(train months as "YYYY-MM[,YYYY-MM...]", test month) by the rule; exits if not plannable."""
+    test_month = test_month or months.default_test_month(cfg)
+    planned = months.plan(test_month, cfg)
+    if planned["action"] != "pipeline":
+        sys.exit(f"Can't train for test month {test_month}: {planned['reason']}")
+    return ",".join(planned["train_months"]), test_month
 
 
 def git_sha() -> str:
@@ -104,11 +119,7 @@ def resolve(args) -> None:
         for attr, out in missing.items():
             setattr(args, attr, terraform_output(out))
 
-    cfg_train, cfg_test = months_from_config()
-    args.train_month = args.train_month or cfg_train
-    args.test_month = args.test_month or cfg_test
-    if not (args.train_month and args.test_month):
-        sys.exit("No train/test month: mark them in config/data.yaml or pass --train-month/--test-month")
+    args.train_month, args.test_month = months_for(args.test_month, month_rule())
     args.git_sha = args.git_sha or git_sha()
     args.region = args.region or os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION") or "us-east-1"
     # The SDK's step validation builds a LocalSession that only reads the
@@ -190,6 +201,7 @@ def build(args, session=None):
         train_month_default=args.train_month,
         test_month_default=args.test_month,
         mlflow_tracking_arn_default=getattr(args, "mlflow_tracking_arn", NO_MLFLOW),
+        git_sha_default=args.git_sha,
         session=session,
     )
 
@@ -200,6 +212,19 @@ def upload_code(s3, bucket: str) -> None:
         key = f"{prefix}/{name}"
         s3.upload_file(str(PIPELINE_SRC / name), bucket, key)
         print(f"  uploaded s3://{bucket}/{key}")
+
+
+def running_executions(sm, pipeline_name: str) -> list[dict]:
+    """Executions of this pipeline still running (newest first).
+
+    The GitHub concurrency group only serialises the workflow jobs, and each
+    job just starts the pipeline and returns, so two dispatches a minute
+    apart used to start two executions. This check is what stops that, for
+    runs from GitHub and from the laptop alike.
+    """
+    page = sm.list_pipeline_executions(PipelineName=pipeline_name, SortBy="CreationTime",
+                                       SortOrder="Descending", MaxResults=20)
+    return [e for e in page.get("PipelineExecutionSummaries", []) if e.get("PipelineExecutionStatus") == "Executing"]
 
 
 def follow(sm, execution_arn: str, poll_seconds: int = 30) -> str:
@@ -277,8 +302,8 @@ def main(argv=None) -> int:
     parser.add_argument("--model-package-group")
     parser.add_argument("--pipeline-name")
     parser.add_argument("--region", help="default: AWS_REGION or us-east-1")
-    parser.add_argument("--train-month", help="YYYY-MM (default: role train in config/data.yaml)")
-    parser.add_argument("--test-month", help="YYYY-MM (default: role test in config/data.yaml)")
+    parser.add_argument("--test-month", help="YYYY-MM (default: the newest data month in config/data.yaml); "
+                                             "the train months follow from the rule there")
     parser.add_argument("--git-sha", help="default: git rev-parse HEAD (+ -dirty)")
     parser.add_argument("--min-improvement", type=float, help="override MinImprovement (default 0.05)")
     parser.add_argument("--param", action="append", default=[], metavar="NAME=VALUE",
@@ -287,6 +312,8 @@ def main(argv=None) -> int:
     parser.add_argument("--mlflow-arn", help="log to this MLflow App instead of the project's (explicit choice only)")
     parser.add_argument("--no-mlflow", action="store_true", help="run with MLflow tracking disabled")
     parser.add_argument("--wait", action="store_true", help="follow the execution until it finishes")
+    parser.add_argument("--allow-concurrent", action="store_true",
+                        help="start even if an execution of this pipeline is still running")
     parser.add_argument("--no-start", action="store_true", help="upsert only")
     parser.add_argument("--dry-run", action="store_true", help="print the definition JSON; no AWS calls")
     args = parser.parse_args(argv)
@@ -330,6 +357,14 @@ def main(argv=None) -> int:
         if name not in ("DataBucket", "MlflowTrackingArn"):
             print(f"  {name} = {value}")
 
+    running = running_executions(sm, args.pipeline_name)
+    if running and not args.allow_concurrent:
+        for e in running:
+            print(f"Still running: {e['PipelineExecutionArn']} ({e.get('PipelineExecutionDisplayName', '')}, "
+                  f"started {e.get('StartTime')})")
+        print("Not starting another execution (the pipeline definition was upserted). Wait for it to finish, "
+              "or pass --allow-concurrent.")
+        return 1
     started = sm.start_pipeline_execution(
         PipelineName=args.pipeline_name,
         PipelineParameters=[{"Name": k, "Value": str(v)} for k, v in parameters.items()],

@@ -12,6 +12,25 @@ locals {
   data_config = yamldecode(file("${path.root}/../../../config/data.yaml"))
   months      = [for m in local.data_config.months : format("%04d-%02d", m.year, m.month)]
 
+  # Continuous training: the router gets the month rule and the manifest's
+  # months (role, key, size), from the same two files ingest_data.py and
+  # run_pipeline.py read
+  manifest = jsondecode(file("${path.root}/../../../config/data-manifest.json"))
+  ct_config_json = jsonencode({
+    train_months = try(local.data_config.training.train_months, 1)
+    months = {
+      for name, f in local.manifest.files :
+      join("-", regex("year=(\\d{4})/month=(\\d{2})/", f.s3_key)) => {
+        role       = f.role
+        s3_key     = f.s3_key
+        size_bytes = f.size_bytes
+      } if startswith(f.s3_key, "raw/yellow/")
+    }
+  })
+  ct_router_function_name = "${var.project_name}-${local.environment}-ct-router"
+  ct_state_machine_name   = "${var.project_name}-${local.environment}-ct-flow"
+  glue_job_name           = "${var.project_name}-${local.environment}-zone-hourly"
+
   # Model package group and SageMaker pipeline share this name
   zone_demand_name = "${var.project_name}-${local.environment}-zone-demand"
 
@@ -80,6 +99,10 @@ module "iam" {
   quality_function_name    = local.quality_function_name
   quality_metric_namespace = local.quality_metric_namespace
   pandas_layer_arn         = local.pandas_layer_arn
+
+  ct_router_function_name = local.ct_router_function_name
+  ct_state_machine_name   = local.ct_state_machine_name
+  glue_job_name           = local.glue_job_name
 }
 
 module "glue" {
@@ -146,4 +169,19 @@ module "monitoring" {
   quality_metric_namespace   = local.quality_metric_namespace
   evaluate_source_path       = "${path.root}/../../../src/pipeline/evaluate.py"
   pandas_layer_arn           = local.pandas_layer_arn
+}
+
+module "ct" {
+  source = "../../modules/ct"
+
+  router_function_name = local.ct_router_function_name
+  router_role_arn      = module.iam.ct_router_role_arn
+  state_machine_name   = local.ct_state_machine_name
+  flow_role_arn        = module.iam.ct_flow_role_arn
+  source_dir           = "${path.root}/../../../src/ct"
+  ct_config_json       = local.ct_config_json
+  data_bucket_name     = module.storage.data_bucket_name
+  glue_job_name        = module.glue.zone_hourly_job_name
+  pipeline_name        = local.zone_demand_name
+  alerts_topic_arn     = module.deploy.alerts_topic_arn
 }

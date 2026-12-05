@@ -55,3 +55,11 @@ resource "aws_s3_bucket_public_access_block" "this" {
   block_public_policy     = true
   restrict_public_buckets = true
 }
+
+# Continuous training: every object created in the data bucket is sent to
+# EventBridge, where a rule picks out raw/yellow/ uploads (modules/ct). The
+# bucket keeps no other notification configuration.
+resource "aws_s3_bucket_notification" "data" {
+  bucket      = aws_s3_bucket.this["data"].id
+  eventbridge = true
+}

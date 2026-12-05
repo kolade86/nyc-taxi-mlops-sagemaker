@@ -1,13 +1,14 @@
 # Source data for the NYC taxi demand forecast.
 #
 # Months were checked with an HTTP HEAD request against the TLC CloudFront
-# URL on 2026-11-28; 2026-09 was then the latest published month.
+# URL: 2026-09 was the latest published month on 2026-11-28, and still was
+# on 2026-12-05 (2026-10 answered 403, as unpublished files do).
 #
-#   train: fits the model (its last 7 days are the validation set)
-#   test:  the following month, scored by the pipeline's quality gate
+#   data:  a regular month; which months a run trains and tests on follows
+#          the rule under "training" below
 #   drift: a month from a different season (winter, with the New Year
-#          holiday), held out for the Model Monitor drift demo in stage 6;
-#          never used for training or evaluation
+#          holiday), held out for the drift demo; never used for training
+#          or testing
 #
 # After changing anything here, regenerate config/data-manifest.json:
 #   python scripts/ingest_data.py --write-manifest
@@ -17,14 +18,32 @@ file_pattern: yellow_tripdata_{year:04d}-{month:02d}.parquet
 
 months:
   - year: 2026
+    month: 7
+    role: data
+  - year: 2026
     month: 8
-    role: train
+    role: data
   - year: 2026
     month: 9
-    role: test
+    role: data
   - year: 2026
     month: 1
     role: drift
+
+# Which months a pipeline run uses: one rule, for scripts/run_pipeline.py and
+# the continuous-training flow (src/ct/months.py implements it).
+#
+#   test month  = the month just released (continuous training), or by
+#                 default the newest "data" month above
+#   train months = the train_months months right before it (the last 7 days
+#                 of the latest one are the validation set)
+#
+# Lag features need history, so the first ~8 days of the earliest train
+# month have none and are dropped (features.py), as in every run so far.
+# A month is only used as a test month if all its train months are listed
+# above; drift months are never used either way.
+training:
+  train_months: 1
 
 zone_lookup:
   url: https://d37ci6vzurychx.cloudfront.net/misc/taxi_zone_lookup.csv
