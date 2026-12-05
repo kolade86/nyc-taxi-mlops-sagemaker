@@ -1,17 +1,18 @@
 # Runbook
 
 How to run the project in a Pluralsight AWS sandbox, step by step. The
-[README](../README.md) gives the overview; the drift analysis is in
-[monitoring.md](monitoring.md).
+[README](../README.md) gives the overview; the drift and model-quality
+analysis is in [monitoring.md](monitoring.md).
 
 Contents:
 1. Per-session start-up
 2. Pipeline and MLflow
 3. Deployment
 4. Drift demo
-5. CI/CD setup
-6. SageMaker Studio (viewing only)
-7. Known issues
+5. Model-quality demo
+6. CI/CD setup
+7. SageMaker Studio (viewing only)
+8. Known issues
 
 Each sandbox lasts at most 8 hours and is a new AWS account. Nothing
 account-specific is hardcoded: Terraform looks up the account ID with
@@ -57,8 +58,11 @@ aws glue get-job-run --job-name "$JOB" --run-id "$RUN_ID" \
 #    Reprocess specific months only:
 #    aws glue start-job-run --job-name "$JOB" --arguments '{"--months":"2026-01"}'
 
-# 8. Check the processed data
+# 8. Check the processed data, then build the model-quality ground truth
+#    (actual trips per zone-hour for 2026-09 and 2026-01, from the processed
+#    data, to s3://<artifacts>/monitoring/ground_truth/; a few seconds)
 python scripts/check_processed.py
+python scripts/build_ground_truth.py
 
 # 9. Run the pipeline (about 10 minutes) and follow each step. Or trigger
 #    "Run Pipeline" in GitHub Actions (see CI/CD setup).
@@ -98,7 +102,9 @@ Rough durations per step, from the sandbox runs:
 | 9. Pipeline | about 10 min (10 min 9 s and 10 min 21 s measured) |
 | 11. First deployment to InService | about 4 min (measured: 3 min 32 s in run 2, from Creating to InService; see docs/results/2026-11-29-run2/deploy-watch.txt) |
 | 13. Drift baseline (automatic, after InService) | under a minute |
+| 8. Ground truth | under a minute |
 | Drift demo (below) | about 25 min |
+| Model-quality demo (below) | about 10 min, plus the drift demo's January traffic |
 
 ## Pipeline and MLflow
 
@@ -206,6 +212,38 @@ takes about 25 minutes:
   previous hour.
 - **Earlier reports:** `python scripts/run_drift_check.py --list 5` shows the
   latest reports.
+
+## Model-quality demo
+
+Drift says the inputs changed; the quality check says whether the model is
+actually worse, by joining each prediction with the actual trips for its
+zone and hour (the inference ID, `"<zone>|<pickup hour>"`, that
+`send_traffic.py` sends with every request). Needs the ground truth (step 8)
+and at least 2,000 matched requests in the window.
+
+| Step | Command | Expect |
+|---|---|---|
+| 1. September traffic | `python scripts/send_traffic.py --month 2026-09 --rows 2000` (~7 min) | |
+| 2. Quality check | the `run_quality_check.py --start … --end …` command step 1 prints, after ~3 min | ok: MAE ≈ 4.53, WAPE ≈ 22.7%, **ratio ≈ 0.975** |
+| 3. January traffic | the drift demo's step 3 (same command: 2,000 rows) | |
+| 4. Quality check | the `run_quality_check.py` command step 3 printed | ok: MAE ≈ 4.61, WAPE ≈ 25.4%, **ratio ≈ 0.991** |
+
+The expected values were measured locally on the same rows with the same
+model (see [monitoring.md](monitoring.md#model-quality-is-the-model-actually-worse));
+the endpoint's numbers should match to a few decimals.
+
+- **What it shows:** January drifts (the drift alarm fires) but the model is
+  not measurably worse on it, so the quality alarm (`<endpoint>-model-quality`,
+  MAE more than 1.25× the evaluation MAE) stays quiet. That is the real
+  data's answer; the alarm path itself is covered by the tests.
+- **The 1,000-row drift traffic is too little:** fewer than 2,000 matched rows
+  are skipped (the ratio's sampling noise is too large below that).
+- **Hourly checks:** the scheduled check runs at 10 past each hour on the
+  previous hour.
+- **Earlier reports:** `python scripts/run_quality_check.py --list 5`.
+- **Where the ID is stored:** in each capture record's `eventMetadata`. To
+  see it: `python scripts/invoke_endpoint.py --rows 1`, wait ~3 minutes, then
+  read the newest file under `s3://<artifacts>/datacapture/<endpoint>/AllTraffic/`.
 
 ## CI/CD setup
 

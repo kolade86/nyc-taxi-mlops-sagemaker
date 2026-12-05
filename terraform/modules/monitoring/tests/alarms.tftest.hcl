@@ -16,6 +16,13 @@ variables {
   baseline_function_name   = "nyc-taxi-mlops-dev-drift-baseline"
   baseline_lambda_role_arn = "arn:aws:iam::000000000000:role/nyc-taxi-mlops-dev-drift-baseline-lambda"
   model_package_group_name = "nyc-taxi-mlops-dev-zone-demand"
+
+  quality_function_name      = "nyc-taxi-mlops-dev-quality-check"
+  quality_lambda_role_arn    = "arn:aws:iam::000000000000:role/nyc-taxi-mlops-dev-quality-lambda"
+  quality_scheduler_role_arn = "arn:aws:iam::000000000000:role/nyc-taxi-mlops-dev-quality-scheduler"
+  quality_metric_namespace   = "nyc-taxi-mlops/quality"
+  evaluate_source_path       = "../../../src/pipeline/evaluate.py"
+  pandas_layer_arn           = "arn:aws:lambda:us-east-1:336392948345:layer:AWSSDKPandas-Python312:32"
 }
 
 run "alarm_on_max_feature_drift_to_the_alerts_topic" {
@@ -124,5 +131,54 @@ run "baseline_built_when_the_endpoint_reaches_in_service" {
   assert {
     condition     = aws_cloudwatch_metric_alarm.baseline_errors.alarm_actions == toset([var.alerts_topic_arn]) && aws_cloudwatch_metric_alarm.baseline_errors.threshold == 1
     error_message = "a failed build must email the alerts topic"
+  }
+}
+
+run "model_quality_alarm_and_hourly_check" {
+  command = plan
+
+  assert {
+    condition     = aws_cloudwatch_metric_alarm.quality.namespace == "nyc-taxi-mlops/quality" && aws_lambda_function.quality.environment[0].variables["METRIC_NAMESPACE"] == aws_cloudwatch_metric_alarm.quality.namespace
+    error_message = "the quality Lambda must publish to the namespace its alarm watches"
+  }
+
+  assert {
+    condition     = aws_cloudwatch_metric_alarm.quality.metric_name == "MAEvsEvaluation" && aws_cloudwatch_metric_alarm.quality.statistic == "Maximum" && aws_cloudwatch_metric_alarm.quality.period == 300
+    error_message = "the alarm must watch MAEvsEvaluation (Maximum, 5-minute periods)"
+  }
+
+  assert {
+    condition     = aws_cloudwatch_metric_alarm.quality.dimensions == tomap({ EndpointName = "nyc-taxi-mlops-dev-zone-demand" })
+    error_message = "the alarm must watch the per-endpoint series (no ModelVersion), so it survives new versions"
+  }
+
+  assert {
+    condition     = aws_cloudwatch_metric_alarm.quality.threshold == 1.25 && aws_cloudwatch_metric_alarm.quality.comparison_operator == "GreaterThanThreshold" && aws_lambda_function.quality.environment[0].variables["MAE_RATIO_THRESHOLD"] == "1.25"
+    error_message = "degraded means MAE more than 1.25x the evaluation MAE, in the alarm and in the Lambda"
+  }
+
+  assert {
+    condition     = aws_cloudwatch_metric_alarm.quality.alarm_actions == toset([var.alerts_topic_arn]) && aws_cloudwatch_metric_alarm.quality.treat_missing_data == "notBreaching"
+    error_message = "the alarm must notify the alerts topic, and skipped checks must not alarm"
+  }
+
+  assert {
+    condition     = aws_lambda_function.quality.environment[0].variables["MIN_MATCHED_ROWS"] == "2000" && aws_lambda_function.quality.environment[0].variables["GROUND_TRUTH_DELAY_HOURS"] == "0"
+    error_message = "the Lambda must use the measured minimum rows and the documented delay"
+  }
+
+  assert {
+    condition     = aws_lambda_function.quality.layers == tolist([var.pandas_layer_arn]) && aws_lambda_function.quality.handler == "quality_lambda.handler"
+    error_message = "the quality Lambda needs the pandas layer (numpy for evaluate.py)"
+  }
+
+  assert {
+    condition     = aws_scheduler_schedule.quality.schedule_expression == "cron(10 * * * ? *)" && aws_scheduler_schedule.quality.target[0].role_arn == var.quality_scheduler_role_arn
+    error_message = "the check runs hourly at 10 past, invoked with the quality scheduler role"
+  }
+
+  assert {
+    condition     = aws_cloudwatch_metric_alarm.quality_errors.dimensions == tomap({ FunctionName = "nyc-taxi-mlops-dev-quality-check" }) && aws_cloudwatch_metric_alarm.quality_errors.alarm_actions == toset([var.alerts_topic_arn])
+    error_message = "a failing quality check must email the alerts topic"
   }
 }

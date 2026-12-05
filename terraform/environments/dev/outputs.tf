@@ -88,6 +88,16 @@ output "drift_baseline_alarm_name" {
   value       = module.monitoring.baseline_alarm_name
 }
 
+output "quality_function_name" {
+  description = "Model-quality Lambda (hourly; scripts/run_quality_check.py runs it on demand)"
+  value       = module.monitoring.quality_function_name
+}
+
+output "quality_alarm_name" {
+  description = "CloudWatch alarm on MAEvsEvaluation (email via the alerts topic)"
+  value       = module.monitoring.quality_alarm_name
+}
+
 output "drift_alarm_name" {
   description = "CloudWatch alarm on MaxFeatureDrift (email via the alerts topic)"
   value       = module.monitoring.alarm_name

@@ -41,6 +41,8 @@ document applies unchanged.
   rows when the endpoint reaches InService (`src/monitoring/baseline.py`,
   shared with the manual fallback `scripts/setup_drift_baseline.py`).
 - **On demand:** `scripts/run_drift_check.py` runs the check for any window.
+- **Model quality** (predictions vs actual trips) is a separate check: see
+  [Model quality](#model-quality-is-the-model-actually-worse) below.
 
 **Why pure Python and no numpy layer:** the distance only needs sorting and
 one pass over two sorted lists. Each baseline feature is stored as its exact
@@ -192,3 +194,94 @@ further from August's (21 vs 16) than January's are (19 vs 16), yet September
 doesn't drift and January does. The check compares the *shape* of each
 distribution, mainly how many zone-hours are quiet or empty, which is what
 changes in winter.
+
+## Model quality: is the model actually worse?
+
+Drift tells us the inputs no longer look like the training data. It does
+not tell us whether the forecasts got worse. For that the predictions have
+to be compared with what actually happened.
+
+```
+EventBridge Scheduler (hourly, 10 min past)
+  -> Lambda src/monitoring/quality_lambda.py
+       which version is deployed?         endpoint -> config -> model -> model package
+       its evaluation MAE                 the package's evaluation.json (ModelMetrics)
+       captured requests + predictions    datacapture/..., each with eventMetadata.inferenceId
+       join on the inference ID           "<zone>|<pickup hour>" -> monitoring/ground_truth/<YYYY-MM>.json
+       MAE, RMSE, WAPE                    src/pipeline/evaluate.py's own functions
+  -> CloudWatch metrics  <project>/quality: ModelMAE, ModelWAPE, MatchedRows, MAEvsEvaluation
+                         (each per EndpointName + ModelVersion, and per EndpointName)
+  -> JSON report         s3://<artifacts>/monitoring/quality/YYYY/MM/DD/<time>-<ok|degraded|skipped>.json
+CloudWatch alarm: MAEvsEvaluation > 1.25 (per endpoint) -> <project>-dev-alerts (email)
+```
+
+- **Join key:** every request carries InvokeEndpoint's `InferenceId`,
+  `"<zone>|<pickup hour>"` (e.g. `161|2026-09-15T07:00:00`), and data capture
+  stores it with the request and response. `send_traffic.py` and
+  `invoke_endpoint.py` send one row per request, so one ID names one
+  forecast. A repeated ID (the same zone-hour forecast twice) counts once.
+- **Ground truth:** `scripts/build_ground_truth.py` turns the processed Glue
+  output into one compact file per serving month (260 zones × hourly trips,
+  0.43 MB for September). It's a script, run once per session after Glue,
+  because ground truth belongs to serving, not training: January isn't in
+  the pipeline at all.
+- **Ground truth arrives late in production.** The demo months are history,
+  so actuals exist immediately. For live traffic the actual trips are known
+  only after the hour (TLC publishes trip data weeks later).
+  `GROUND_TRUTH_DELAY_HOURS` shifts the scheduled window back by that much,
+  and requests whose month has no ground truth yet are counted
+  (`no_ground_truth`, `missing_months`), not treated as errors.
+- **Same metric code as the pipeline:** the Lambda imports `evaluate.py`, so
+  the live MAE/RMSE/WAPE are computed exactly as the model was scored. That
+  needs numpy, which comes from the AWS-managed "AWS SDK for pandas" layer
+  (the drift Lambda stays pure Python).
+- **Alarm per endpoint, not per version:** the ratio is also published
+  without the version dimension, so the alarm doesn't need changing when a
+  new version is deployed.
+
+### Measured on real data (v2 model, local)
+
+The v2 model (downloaded read-only) scored locally reproduces its
+evaluation MAE exactly (4.6486 on the 187,200 September test rows), so the
+numbers below are what the endpoint will produce.
+
+| Traffic | Rows | MAE | WAPE | MAE vs evaluation |
+|---|---|---|---|---|
+| September, whole month | 187,200 | 4.649 | 23.4% | 1.000 |
+| January, whole month | 143,780 | 4.986 | 26.1% | **1.073** |
+| September, `send_traffic.py --rows 2000` (seed 0) | 2,000 | 4.530 | 22.7% | 0.975 |
+| January, `send_traffic.py --rows 2000` (seed 0) | 2,000 | 4.606 | 25.4% | 0.991 |
+
+**January is only about 7% worse.** Its inputs drift clearly (the drift
+check flags `rolling_mean_7d` at 0.190), but the model copes: the lag
+features carry the new level. Drift and degradation are different
+questions, which is why both checks exist.
+
+**Sampling noise decides the minimum rows and the threshold.** Per-request
+errors are heavy-tailed (a few busy zone-hours are off by 100+ trips), so a
+small sample's MAE swings a lot. Spread of the ratio over 5,000 random
+samples of each size:
+
+| Matched rows | September: sd | September: 99.9th percentile | September above 1.2 | September above 1.25 | January above 1.25 |
+|---|---|---|---|---|---|
+| 1,000 | 0.097 | 1.354 | 2.46% | 0.94% | 5.2% |
+| 2,000 | 0.069 | 1.241 | 0.40% | **0.06%** | 1.0% |
+| 3,000 | 0.056 | 1.184 | 0.06% | 0.02% | 0.3% |
+| 5,000 | 0.043 | 1.141 | 0% | 0% | 0.04% |
+
+- **Minimum 2,000 matched rows:** below that, unchanged traffic alone
+  crosses any useful threshold too often (1,000 rows: 99.9th percentile 1.35).
+- **Threshold 1.25** (MAE 25% worse than at evaluation): unchanged traffic
+  crosses it in 0.06% of 2,000-row checks; 1.2 would be 0.4%, about one
+  false alarm every 250 checks. If errors grew in proportion, a 40% worse
+  model (ratio 1.4, spread about 0.097) would be caught by about 94% of
+  2,000-row checks and a 50% worse one by about 99% (estimates from the
+  spread above).
+- **In production** traffic would be every zone every hour (260 rows/hour),
+  so the scheduled window would cover a day (about 6,000 rows), with a
+  correspondingly smaller spread.
+
+**Known gap:** captures don't record which model version served a request.
+If a deployment happens inside a window, its requests are scored against
+the version deployed at check time.
+

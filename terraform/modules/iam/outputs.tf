@@ -33,6 +33,16 @@ output "baseline_lambda_role_arn" {
   value       = aws_iam_role.baseline_lambda.arn
 }
 
+output "quality_lambda_role_arn" {
+  description = "ARN of the role the model-quality Lambda runs as"
+  value       = aws_iam_role.quality_lambda.arn
+}
+
+output "quality_scheduler_role_arn" {
+  description = "ARN of the role EventBridge Scheduler uses to invoke the quality Lambda"
+  value       = aws_iam_role.quality_scheduler.arn
+}
+
 output "drift_lambda_role_arn" {
   description = "ARN of the role the drift-check Lambda runs as"
   value       = aws_iam_role.drift_lambda.arn

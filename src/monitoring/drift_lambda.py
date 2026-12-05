@@ -27,18 +27,19 @@ Event (all optional):
 
 from __future__ import annotations
 
-import base64
 import json
 import logging
 import os
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 import boto3
 from botocore.exceptions import ClientError
 
 import baseline as B
 import drift
+# Capture reading is shared with the model-quality check (capture.py)
+from capture import hour_prefixes, parse_time, records, request_rows, window  # noqa: F401
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
@@ -69,33 +70,6 @@ def settings() -> dict:
     }
 
 
-# ---- window ----------------------------------------------------------------------
-
-
-def parse_time(value: str) -> datetime:
-    return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(timezone.utc)
-
-
-def window(event: dict, now: datetime) -> tuple[datetime, datetime]:
-    if event.get("start") and event.get("end"):
-        start, end = parse_time(event["start"]), parse_time(event["end"])
-    else:
-        end = parse_time(event["end"]) if event.get("end") else now
-        start = end - timedelta(hours=float(event.get("hours", 1)))
-    if start >= end:
-        raise ValueError(f"empty window: {start} .. {end}")
-    return start, end
-
-
-def hour_prefixes(base: str, start: datetime, end: datetime) -> list[str]:
-    """Capture files live under <base><YYYY>/<MM>/<DD>/<HH>/ (UTC hour of capture)."""
-    prefixes, hour = [], start.replace(minute=0, second=0, microsecond=0)
-    while hour < end:
-        prefixes.append(f"{base}{hour:%Y/%m/%d/%H}/")
-        hour += timedelta(hours=1)
-    return prefixes
-
-
 # ---- deployed version and baseline ----------------------------------------------
 
 
@@ -115,42 +89,22 @@ def load_baseline(s3, bucket: str, key: str) -> dict:
 # ---- captured requests ---------------------------------------------------------------
 
 
-def request_rows(record: dict) -> list[str]:
-    """CSV lines of one captured request (one request may hold several rows)."""
-    data = record["captureData"]["endpointInput"]
-    text = data.get("data", "")
-    if data.get("encoding") == "BASE64":
-        text = base64.b64decode(text).decode("utf-8")
-    return [line for line in text.splitlines() if line.strip()]
-
-
 def read_window(s3, bucket: str, prefixes: list[str], start: datetime, end: datetime,
                 columns: int) -> tuple[list[list[float]], int, int]:
     """(rows, requests, malformed rows) for captures with inferenceTime in [start, end)."""
     rows, requests, malformed = [], 0, 0
-    paginator = s3.get_paginator("list_objects_v2")
-    for prefix in prefixes:
-        for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
-            for obj in page.get("Contents", []):
-                body = s3.get_object(Bucket=bucket, Key=obj["Key"])["Body"].read().decode("utf-8")
-                for line in body.splitlines():
-                    if not line.strip():
-                        continue
-                    record = json.loads(line)
-                    when = parse_time(record["eventMetadata"]["inferenceTime"])
-                    if not (start <= when < end):
-                        continue
-                    requests += 1
-                    for csv_row in request_rows(record):
-                        try:
-                            values = [float(v) for v in csv_row.split(",")]
-                        except ValueError:
-                            malformed += 1
-                            continue
-                        if len(values) != columns:
-                            malformed += 1
-                            continue
-                        rows.append(values)
+    for record in records(s3, bucket, prefixes, start, end):
+        requests += 1
+        for csv_row in request_rows(record):
+            try:
+                values = [float(v) for v in csv_row.split(",")]
+            except ValueError:
+                malformed += 1
+                continue
+            if len(values) != columns:
+                malformed += 1
+                continue
+            rows.append(values)
     return rows, requests, malformed
 
 
