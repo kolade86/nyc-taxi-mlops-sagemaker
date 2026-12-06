@@ -36,6 +36,15 @@ matching the laptop run:
 | Drift: 1,790 January requests | `rolling_mean_7d` 0.190 ≥ 0.1: **drift** ([report](docs/results/2026-11-29-run2/drift-january.txt)) |
 | Alarm | OK → ALARM about 90 s after the check, email sent through SNS ([details](docs/monitoring.md)) |
 
+**Added and proven live on 5 Dec 2026** (two sandbox accounts):
+
+| Improvement | What happened | Evidence |
+|---|---|---|
+| Drift baseline follows the deployment | Approving v2 updated the endpoint; its InService event built v2's baseline (143,780 rows, 0.48 MB) in 4 s, with no manual step. A duplicate event a second later was skipped | [Lambda log](docs/results/2026-12-05-auto-baseline/part-b-lambda-log.txt) |
+| Model quality against actual trips | 2,000 September requests: MAE 4.530 vs 4.649 at evaluation (0.975×). 2,000 January requests: MAE 4.606 (0.991×) while `rolling_mean_7d` drifted (0.201) and the drift alarm fired; the quality alarm stayed OK, because drift isn't always degradation | [quality](docs/results/2026-12-05-model-quality/4-january-quality.txt), [drift](docs/results/2026-12-05-model-quality/4-january-drift.txt), [alarms](docs/results/2026-12-05-model-quality/5-alarms.txt) |
+| Champion-challenger gate | `MaxDepth=1`: rejected by the baseline gate (MAE 4.9579, 3.48% better than the baseline, 5% needed). `MaxDepth=3`: rejected by the champion gate (4.7758 vs champion v2's 4.6486, 2.74% worse). Normal retrain: a tie at 4.6486, registered as v3 with `champion_gate=tie` | [pipeline steps](docs/results/2026-12-05-champion-challenger/1-all-three-runs.txt), [v3 metadata](docs/results/2026-12-05-champion-challenger/2-v3-metadata.json) |
+| Continuous training | Fresh account, no models. Uploading July, August and January started three flows by themselves; the run testing on August was rejected by the baseline gate (MAE 3.7732, 0.63% better). Releasing September started its flow, which trained on August and registered v1 for approval: MAE 4.6486, "champion gate not applied" (no champion yet). Uploading September again started nothing | [flows](docs/results/2026-12-05-continuous-training/6-flows.txt), [September run](docs/results/2026-12-05-continuous-training/4-month-2026-09-output.json), [v1 at approval](docs/results/2026-12-05-continuous-training/5-approve.txt), [duplicate ignored](docs/results/2026-12-05-continuous-training/6-router-log.txt) |
+
 ![Pipeline execution started from GitHub Actions: Features, Train, Evaluate, QualityGate, Register](docs/results/2026-11-29-run3/pipeline-graph.png)
 
 ## Architecture
@@ -67,6 +76,7 @@ flowchart LR
   GT --> QL --> CW
   DL -.->|errors| CW
   BL -.->|errors| CW
+  SFN -.->|failures| CW
 
   subgraph GH[GitHub Actions, OIDC, one environment per role]
     PLAN[Terraform Plan] ~~~ RUN[Run Pipeline] ~~~ APPLY[Terraform Apply]
@@ -83,10 +93,11 @@ flowchart LR
 | **Pipeline and gates** | Features use only data at least 24 h old (lags, 7-day mean). Built-in XGBoost with `count:poisson`. Evaluate scores the new model (challenger), the baseline and the champion (latest Approved version, found at run time) on the same test rows. Registered only if its MAE is ≥ 5% below the baseline **and** no worse than the champion's; a failed gate says which and by how much. | [src/pipeline/](src/pipeline/pipeline.py) |
 | **Tracking** | One MLflow run per pipeline execution: params, metrics, both gate outcomes, `evaluation.json`. The registered version carries `git_sha`, `mlflow_run_id` and the champion comparison. | [evaluate.py](src/pipeline/evaluate.py) |
 | **Deployment** | Approval is the trigger. EventBridge → Lambda → model, endpoint config (100% data capture) → endpoint. Idempotent, with errors alarmed. | [src/deploy/](src/deploy/deploy_endpoint.py) |
-| **Monitoring** | When the endpoint reaches InService, a Lambda builds the served version's baseline from its own training features (skipped if it exists; errors alarmed). An hourly Lambda compares captured requests with that baseline (KS distance minus a small-sample allowance, threshold 0.1). It publishes CloudWatch metrics, writes JSON reports, and an alarm emails through SNS. A second hourly Lambda joins each prediction with the actual trips for its zone and hour (inference ID `<zone>\|<hour>`), computes MAE/RMSE/WAPE with the pipeline's own functions, and alarms if MAE is more than 1.25× the evaluation MAE. | [src/monitoring/](src/monitoring/drift_lambda.py), [docs/monitoring.md](docs/monitoring.md) |
+| **Drift monitoring** | When the endpoint reaches InService, a Lambda traces the served version to its training run and builds its baseline (skipped if it exists; errors alarmed). An hourly Lambda compares captured requests with that baseline (KS distance minus a small-sample allowance, threshold 0.1), publishes CloudWatch metrics and JSON reports, and an alarm emails through SNS. | [src/monitoring/](src/monitoring/drift_lambda.py), [docs/monitoring.md](docs/monitoring.md) |
+| **Model quality** | Each request carries an inference ID (`<zone>\|<hour>`) that data capture stores. An hourly Lambda joins predictions with the actual trips, computes MAE/RMSE/WAPE with the pipeline's own functions, and alarms if MAE is more than 1.25× the deployed version's evaluation MAE (needs 2,000 matched rows). | [quality_lambda.py](src/monitoring/quality_lambda.py), [docs/monitoring.md](docs/monitoring.md#model-quality-is-the-model-actually-worse) |
 | **CI/CD** | PRs: checks, tests, `terraform test`, then a read-only plan in the job summary. Main: Run Pipeline (retrain on code changes; one execution at a time). Manual typed `apply`. No stored keys: OIDC, one role per GitHub environment. | [.github/workflows/](.github/workflows/) |
 
-243 pytest tests and 7 `terraform test` runs (mocked AWS) run on pull requests.
+245 pytest tests and 7 `terraform test` runs (mocked AWS) run on pull requests.
 
 ## Design decisions
 
@@ -121,6 +132,10 @@ flowchart LR
 | Every CI assume-role failed | GitHub's immutable subject includes owner and repo IDs (`repo:owner@id/repo@id:…`) | Trust the exact ID-qualified subjects; failure summary shows how to check `sub` in CloudTrail | [#16](https://github.com/kolade86/nyc-taxi-mlops-sagemaker/pull/16) |
 | Drift alarm looked silent | Not a bug: the alarm fired 90 s after the check; its reason shows the period start, and the console showed local time | Regression test for metric timestamps, and docs on reading alarm times | [#13](https://github.com/kolade86/nyc-taxi-mlops-sagemaker/pull/13) |
 | GitHub environment setup returned HTTP 400 | A bash `${…}` expansion closed early and left invalid JSON | Build the JSON in a variable | [#19](https://github.com/kolade86/nyc-taxi-mlops-sagemaker/pull/19) |
+| SageMaker sent the endpoint's InService event twice; two baseline builds ran at once | Events can be delivered more than once | The baseline is written with an S3 conditional write; the second build logged "baseline written meanwhile" and stopped | [#22](https://github.com/kolade86/nyc-taxi-mlops-sagemaker/pull/22) |
+| Quality check skipped September traffic: 1,999 matched rows, 2,000 needed | `send_traffic.py` printed a window ending at the last send; data capture stamped that request a moment later | The printed window ends 60 s after the last send | [#25](https://github.com/kolade86/nyc-taxi-mlops-sagemaker/pull/25) |
+| Two pipeline executions ran for one commit, started 2 min 36 s apart and overlapping ([screenshot](docs/results/2026-12-05-auto-baseline/two-runs-one-commit.png)) | The GitHub concurrency group only queues jobs, and each job returns as soon as it has started the pipeline | `run_pipeline.py` refuses to start while an execution is running; the continuous-training flow waits for the pipeline to be free | [#28](https://github.com/kolade86/nyc-taxi-mlops-sagemaker/pull/28) |
+| First apply of the continuous-training flow failed: `SCHEMA_VALIDATION_FAILED` | A Retry used `MaxIntervalSeconds` (and a `Comment`), which Step Functions doesn't accept; validate and mocked tests can't see it, AWS checks only on create | `MaxDelaySeconds`, plus a test that checks every field of the definition against the schema | [#28](https://github.com/kolade86/nyc-taxi-mlops-sagemaker/pull/28) |
 
 ## Limitations and what I'd do next
 

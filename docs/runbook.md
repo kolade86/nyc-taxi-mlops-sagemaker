@@ -54,7 +54,7 @@ python scripts/run_pipeline.py --no-start
 #    (see "Continuous training"), so Glue and the pipeline run by themselves:
 #      month-2026-07, month-2026-01  processed only
 #      month-2026-08                 train 07, test 08: rejected by the
-#                                    baseline gate (0.62% better, 5% needed)
+#                                    baseline gate (0.63% better, 5% needed)
 #      month-2026-09                 train 08, test 09: registered (MAE 4.6486)
 #    --hold-back 2026-07 skips the July-trained run (and saves ~15 min).
 python scripts/ingest_data.py
@@ -289,7 +289,7 @@ locally in the same XGBoost image, on Glue output reproduced locally
 | Step | Command | Expect |
 |---|---|---|
 | 1. Start-up | steps 1–6 above | pipeline created, no versions |
-| 2. Ingest everything except the month to release | `python scripts/ingest_data.py --hold-back 2026-09` | flows `month-2026-07` and `month-2026-01`: processed only. `month-2026-08` trains by itself (train 07, test 08) and ends "not registered": **BaselineGateFailed**, MAE 3.7732 vs baseline 3.7969, 0.62% better, 5% needed. Still no versions |
+| 2. Ingest everything except the month to release | `python scripts/ingest_data.py --hold-back 2026-09` | flows `month-2026-07` and `month-2026-01`: processed only. `month-2026-08` trains by itself (train 07, test 08) and ends "not registered": **BaselineGateFailed**, MAE 3.7732 vs baseline 3.7969, 0.63% better, 5% needed (measured live, see docs/results/2026-12-05-continuous-training/). Still no versions |
 | 3. Release the new month | `python scripts/release_month.py 2026-09` | flow `month-2026-09`: Glue (08, 09), pipeline train 08 / test 09. MAE **4.6486**, 9.50% better than the baseline (5.1365); no Approved version, so `champion_gate` is "no champion: baseline gate only". The flow ends "candidate registered": **v1, PendingManualApproval** (about 15 min) |
 | 4. Approve the first champion | `python scripts/approve_model.py` (y), then `python scripts/watch_endpoint.py --version 1` | the only step a person takes; v1 deploys and is the champion from now on |
 | 5. The same month again | `python scripts/release_month.py 2026-09 --force` | router log: "ignored: this month already has a flow (duplicate event)"; no new execution, no second pipeline run |
