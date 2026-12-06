@@ -1,0 +1,13 @@
+$ python scripts/ingest_data.py --hold-back 2026-09
+Held back yellow_tripdata_2026-09.parquet: release it with python scripts/release_month.py 2026-09
+Download and verify:
+  verified    yellow_tripdata_2026-07.parquet (3,530,109 rows)
+  verified    yellow_tripdata_2026-08.parquet (3,336,716 rows)
+  verified    yellow_tripdata_2026-01.parquet (3,724,889 rows)
+  verified    taxi_zone_lookup.csv (265 rows)
+Upload to s3://nyc-taxi-mlops-dev-381492282975-data:
+  uploading   raw/yellow/year=2026/month=07/yellow_tripdata_2026-07.parquet
+  uploading   raw/yellow/year=2026/month=08/yellow_tripdata_2026-08.parquet
+  uploading   raw/yellow/year=2026/month=01/yellow_tripdata_2026-01.parquet
+  uploading   raw/reference/taxi_zone_lookup.csv
+Done.

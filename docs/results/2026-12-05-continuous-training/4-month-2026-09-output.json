@@ -1,0 +1,1 @@
+{"month":"2026-09","outcome":"candidate registered as PendingManualApproval; approving it (scripts/approve_model.py) is up to a person","train_month":"2026-08","test_month":"2026-09","pipeline_execution":"arn:aws:sagemaker:us-east-1:381492282975:pipeline/nyc-taxi-mlops-dev-zone-demand/execution/plqqk936efto"}

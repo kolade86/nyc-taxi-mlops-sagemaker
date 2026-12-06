@@ -1,0 +1,8 @@
+2026-12-06T00:09:00 INIT_START Runtime Version: python:3.12.mainlinev2.v86	Runtime Version ARN: arn:aws:lambda:us-east-1::runtime:9d15a516fef11563a8c452bd8d3fe5a5a120b73013e74783e925235557467534
+2026-12-06T00:09:01 START RequestId: 922708b5-d4d5-44b4-9c59-1f8f7123681f Version: $LATEST
+2026-12-06T00:09:01 [INFO]	2026-12-06T00:09:01.210Z	922708b5-d4d5-44b4-9c59-1f8f7123681f	Found credentials in environment variables.
+2026-12-06T00:09:03 [INFO]	2026-12-06T00:09:03.728Z	922708b5-d4d5-44b4-9c59-1f8f7123681f	{"decision": "event received", "detail_type": "Object Created", "bucket": "nyc-taxi-mlops-dev-381492282975-data", "key": "raw/yellow/year=2026/month=09/yellow_tripdata_2026-09.parquet", "size": 67374896}
+2026-12-06T00:09:03 [INFO]	2026-12-06T00:09:03.728Z	922708b5-d4d5-44b4-9c59-1f8f7123681f	{"decision": "planned", "month": "2026-09", "action": "pipeline", "train_months": ["2026-08"], "test_month": "2026-09", "glue_months": ["2026-08", "2026-09"], "reason": "train on 2026-08, test on 2026-09"}
+2026-12-06T00:09:04 [INFO]	2026-12-06T00:09:04.395Z	922708b5-d4d5-44b4-9c59-1f8f7123681f	{"decision": "ignored: this month already has a flow (duplicate event)", "month": "2026-09", "execution": "arn:aws:states:us-east-1:381492282975:execution:nyc-taxi-mlops-dev-ct-flow:month-2026-09"}
+2026-12-06T00:09:04 END RequestId: 922708b5-d4d5-44b4-9c59-1f8f7123681f
+2026-12-06T00:09:04 REPORT RequestId: 922708b5-d4d5-44b4-9c59-1f8f7123681f	Duration: 3360.78 ms	Billed Duration: 3689 ms	Memory Size: 128 MB	Max Memory Used: 93 MB	Init Duration: 327.43 ms
