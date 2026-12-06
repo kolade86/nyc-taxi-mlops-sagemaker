@@ -1,0 +1,5 @@
+  present     yellow_tripdata_2026-09.parquet
+Verified yellow_tripdata_2026-09.parquet: 3,876,044 rows, SHA-256 32d8d883e3fb9c0d..., matches the manifest
+  uploading   s3://nyc-taxi-mlops-dev-381492282975-data/raw/yellow/year=2026/month=09/yellow_tripdata_2026-09.parquet
+Released 2026-09. Continuous training starts from the upload event; follow it with:
+  aws stepfunctions list-executions --state-machine-arn "$(terraform -chdir=terraform/environments/dev output -raw ct_state_machine_arn)" --max-results 5

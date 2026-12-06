@@ -1,0 +1,12 @@
+$ python scripts/approve_model.py
+Version 1 of nyc-taxi-mlops-dev-zone-demand: PendingManualApproval
+  ARN: arn:aws:sagemaker:us-east-1:381492282975:model-package/nyc-taxi-mlops-dev-zone-demand/1
+  git_sha: aab9e9c59da33e8045edfe3098b974760df21540
+  mlflow_run_id: 98c033c6119644fabee725f75e5cf0b5
+  model_mae: 4.6486
+  baseline_mae: 5.1365
+  improvement_mae: 9.5%
+  vs_champion: Champion gate not applied: none: no Approved version in nyc-taxi-mlops-dev-zone-demand; the baseline gate alone decides.
+  evaluation: s3://nyc-taxi-mlops-dev-381492282975-artifacts/pipeline/nyc-taxi-mlops-dev-zone-demand/plqqk936efto/evaluation/evaluation.json
+Approve and deploy this version? [y/N] y
+Approved: arn:aws:sagemaker:us-east-1:381492282975:model-package/nyc-taxi-mlops-dev-zone-demand/1
